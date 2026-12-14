@@ -1,0 +1,127 @@
+{
+  "name": "code-atlas",
+  "displayName": "Code Atlas",
+  "description": "在 Vue 模板中追踪文案来源与场景分支",
+  "publisher": "code-atlas-local",
+  "version": "0.1.0",
+  "private": true,
+  "engines": {
+    "vscode": "^1.100.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "main": "./dist/extension.cjs",
+  "activationEvents": [
+    "onLanguage:vue"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "codeAtlas.explore",
+        "title": "探索文案来源",
+        "category": "Code Atlas",
+        "icon": "$(search)"
+      },
+      {
+        "command": "codeAtlas.filter",
+        "title": "筛选场景",
+        "category": "Code Atlas",
+        "icon": "$(filter)"
+      },
+      {
+        "command": "codeAtlas.back",
+        "title": "返回上一步",
+        "category": "Code Atlas",
+        "icon": "$(arrow-left)"
+      },
+      {
+        "command": "codeAtlas.forward",
+        "title": "前进",
+        "category": "Code Atlas",
+        "icon": "$(arrow-right)"
+      },
+      {
+        "command": "codeAtlas.history",
+        "title": "探索历史",
+        "category": "Code Atlas",
+        "icon": "$(history)"
+      },
+      {
+        "command": "codeAtlas.refresh",
+        "title": "重新分析",
+        "category": "Code Atlas",
+        "icon": "$(refresh)"
+      }
+    ],
+    "views": {
+      "explorer": [
+        {
+          "id": "codeAtlas.paths",
+          "name": "Code Atlas",
+          "visibility": "collapsed",
+          "contextualTitle": "Code Atlas"
+        }
+      ]
+    },
+    "menus": {
+      "editor/context": [
+        {
+          "command": "codeAtlas.explore",
+          "when": "editorLangId == vue",
+          "group": "navigation@6"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "codeAtlas.back",
+          "when": "view == codeAtlas.paths",
+          "group": "navigation@1"
+        },
+        {
+          "command": "codeAtlas.forward",
+          "when": "view == codeAtlas.paths",
+          "group": "navigation@2"
+        },
+        {
+          "command": "codeAtlas.filter",
+          "when": "view == codeAtlas.paths",
+          "group": "navigation@3"
+        },
+        {
+          "command": "codeAtlas.history",
+          "when": "view == codeAtlas.paths",
+          "group": "navigation@4"
+        },
+        {
+          "command": "codeAtlas.refresh",
+          "when": "view == codeAtlas.paths",
+          "group": "navigation@5"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "codeAtlas.explore",
+        "key": "alt+enter",
+        "when": "editorTextFocus && editorLangId == vue"
+      }
+    ]
+  },
+  "scripts": {
+    "check": "tsc --noEmit",
+    "build": "npm run check && esbuild src/extension.ts --platform=node --target=node20 --bundle --external:vscode --outfile=dist/extension.cjs --legal-comments=eof",
+    "test": "tsx --test test/*.test.ts",
+    "pack": "npm run build && vsce package --no-dependencies --allow-missing-repository --skip-license --out dist/code-atlas.vsix"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "1.100.0",
+    "@vscode/vsce": "^3.6.0",
+    "@vue/compiler-dom": "3.5.34",
+    "@vue/compiler-sfc": "3.5.34",
+    "typescript": "5.9.3",
+    "esbuild": "^0.25.0",
+    "tsx": "^4.20.0"
+  }
+}

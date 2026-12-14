@@ -1,0 +1,336 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark"><title>Code Atlas · 代码探索</title>
+<style>
+*{box-sizing:border-box} :root{--bg:#17191d;--panel:#1d2025;--line:#34373e;--fg:#e6e8ec;--muted:#a1a8b3;--accent:#62dfbc;--tint:#203d38;--hover:#2a2e35;--blue:#8dc7ff;--gold:#edbf84;--mono:Consolas,'SFMono-Regular','Liberation Mono',monospace}body{background:var(--bg);color:var(--fg);font:14px/1.55 'Segoe UI','Microsoft YaHei UI',sans-serif;margin:0;height:100vh;height:100dvh;display:flex;flex-direction:column;overflow:hidden}*{scrollbar-width:thin;scrollbar-color:#41464f transparent}button,select,input{font:inherit;color:inherit}button,select{background:none;border:none;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:7px;padding:6px 9px;min-height:30px;border-radius:5px;flex:none}button:hover:not(:disabled),select:hover{background:var(--hover);color:white}button:active:not(:disabled){transform:translateY(1px)}button:disabled{opacity:.34;cursor:default}button:focus-visible,select:focus-visible,input:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}svg{height:17px;width:17px;flex:none;vertical-align:middle;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}svg *{pointer-events:none}b,strong{font-weight:600}small{font-size:12px;color:var(--muted)}code,.mono{font-family:var(--mono)}header,footer,.bar,.row,.path,.tabs,.filetabs{display:flex;align-items:center}.grow{flex:1;min-width:0}.bar,.row{gap:9px}.icon{padding:6px;color:var(--muted)}.active,.teal{color:var(--accent)}button.active{background:var(--tint)}header{height:53px;flex:none;background:#131518;border-bottom:1px solid var(--line);padding:0 16px;gap:12px}header strong{font-size:18px}header strong svg{width:27px;height:27px;color:var(--accent);margin-right:9px}header small{font-size:11px;background:#2a2e34;border-radius:4px;padding:2px 7px}.sep{height:18px;border-left:1px solid var(--line);margin:0 3px}.project{color:var(--muted);font:13px var(--mono)}.examples{display:flex;gap:2px;background:#202328;border-radius:6px;padding:3px}.examples button{font-size:13px;color:var(--muted);padding:4px 13px}.examples .picked{background:#373b42;color:white}.workspace{display:grid;grid-template-columns:minmax(0,1fr) clamp(415px,38%,570px);flex:1;min-height:0}.editor,aside{display:flex;flex-direction:column;min-height:0;min-width:0}.editor{background:#181a1e}aside{background:var(--panel);border-left:1px solid var(--line)}.bar{flex:none;height:44px;border-bottom:1px solid var(--line);padding:0 14px}.editor .bar{background:#141619;padding-left:0;gap:0}.filetabs{height:100%;overflow:auto;scrollbar-width:none}.filetabs button{font:13px var(--mono);height:100%;border-right:1px solid var(--line);border-radius:0;padding:0 15px;color:var(--muted)}.filetabs .current{box-shadow:inset 0 2px var(--accent);background:#1e2126;color:white}.lang{font:bold 12px var(--mono);color:var(--blue)}.lang.vue{color:var(--accent)}.crumb{padding:9px 17px;color:var(--muted);font:13px/18px var(--mono);overflow:auto;white-space:nowrap;flex:none;scrollbar-width:none}.crumb svg{width:13px;margin:0 6px;color:#717b89}.code{overflow:auto;flex:1;padding:10px 0 50px;position:relative;tab-size:2}.source{min-width:max-content;font:15px/1.76 var(--mono);color:#dce1e9;white-space:pre}.line{display:flex;align-items:center;min-height:1.76em;padding-right:25px;position:relative;cursor:text}.line.here{background:#203532;box-shadow:inset 3px 0 var(--accent)}.ln{display:inline-block;text-align:right;user-select:none;color:#818895;font-size:13px;width:58px;margin-right:23px}.here .ln{color:var(--accent)}.line .go{position:absolute;left:5px;top:2px;min-height:20px;padding:3px;opacity:0;color:var(--accent)}.line:hover .go,.line.here .go,.go:focus-visible{opacity:1}.go svg{width:15px;height:15px}.tag{color:#86bcf3}.att{color:#b9a3fc}.kw{color:#d79be9}.string{color:#edb280}.com{color:#88949f}.bool{color:#8bcaff}.line .sym{display:inline;font:inherit;line-height:1.25;padding:0;min-height:0;border-radius:2px;color:#91dfce;text-decoration:underline dotted #618880;text-underline-offset:4px}.line .sym:hover,.line.here .sym{background:#305950;color:#bcfbe8}.source .lens{margin-left:81px;padding:0 5px;min-height:22px;font:12px 'Segoe UI',sans-serif;color:var(--accent)}.lens svg{width:14px}.editorBottom{border-top:1px solid var(--line);padding:10px 15px;flex-wrap:wrap;gap:5px;color:var(--muted);font-size:13px}.editorBottom button{font-size:12px}.cta{color:#102e25;background:var(--accent);font-weight:600;padding:6px 14px}.cta:hover:not(:disabled){background:#83f1d1;color:#102e25}.bar b{font-size:14px}.toggle{font-size:12px;color:var(--muted)}.switch{height:15px;width:27px;background:#535a65;border-radius:10px;padding:3px}.switch:before{content:'';display:block;width:9px;height:9px;border-radius:100%;background:#fff}.toggle[aria-checked=true] .switch{background:#368570}.toggle[aria-checked=true] .switch:before{margin-left:auto}.path{min-height:40px;overflow:auto;scrollbar-width:thin;padding:3px 12px;gap:1px;white-space:nowrap;color:var(--muted);font-size:12px}.path svg{width:13px}.path button{padding:4px 6px}.path button:last-child{color:var(--fg)}.title{padding:10px 20px 16px}.title h1{font:600 21px/1.35 var(--mono);overflow-wrap:anywhere;margin:0}.title .jump{padding:3px 0;font-size:12px;min-height:22px;color:var(--muted);text-align:left;overflow-wrap:anywhere;white-space:normal;flex-shrink:1}.jump svg{width:14px}.type{font:12px var(--mono);border:1px solid #42685f;color:var(--accent);padding:2px 6px;border-radius:4px}.tabs{gap:20px;border-bottom:1px solid var(--line);padding:0 20px}.tabs button{font-size:13px;color:var(--muted);padding:9px 1px;border-radius:0;border-bottom:2px solid transparent}.tabs .on{border-color:var(--accent);color:var(--accent)}.tabs svg{width:15px}.scroll{flex:1;min-height:0;overflow:auto;overflow-wrap:anywhere}.content{padding:16px 20px 20px}.filter{font-size:13px;gap:6px;flex-wrap:wrap;color:var(--muted);margin-bottom:16px}.filter select{font:13px 'Microsoft YaHei UI',sans-serif;background:#272b31;color:var(--fg);border:1px solid #454951;padding:5px 7px;max-width:100%}.filter select.filtered{border-color:#478a78;color:var(--accent)}.eyebrow{color:var(--muted);font-size:12px;font-weight:500}.trail{position:relative;margin-bottom:6px}.step{display:flex;align-items:flex-start;gap:12px;position:relative;padding-bottom:16px}.step:not(:last-child):before{content:'';position:absolute;top:26px;bottom:-2px;left:12px;border-left:1px solid #45535a}.node{width:26px;height:26px;border-radius:6px;display:grid;place-items:center;color:var(--accent);background:var(--tint);flex:none}.node svg{width:15px}.step:nth-child(3n) .node{background:#293748;color:var(--blue)}.step strong{font-size:14px;line-height:25px}.step .jump,.item .jump{color:var(--muted);font:12px var(--mono);padding:3px 0;text-align:left;max-width:100%;justify-content:flex-start;min-height:20px;white-space:normal;overflow-wrap:anywhere}.step .jump:hover,.item .jump:hover,.title .jump:hover{color:var(--accent);background:none;text-decoration:underline}.step .row{gap:5px}.step .detail{margin-top:4px;color:#bcc3cd;font-size:13px}.step code{font-size:13px;color:#b4d9ff}.fold{min-height:26px;font-size:12px;color:var(--muted);padding:0 4px}.subline{border-left:1px solid #47535d;margin:7px 0 0 3px;padding-left:12px;font-size:13px}.rule{display:flex;width:100%;gap:8px;align-items:center;justify-content:space-between;text-align:left;font-size:13px;border-bottom:1px solid #30353b;border-radius:0;padding:9px 3px;white-space:normal}.rule:last-child{border-bottom:0}.rule .value{font:13px/1.4 var(--mono);color:var(--gold);text-align:right;min-width:0;flex-shrink:1;overflow-wrap:anywhere}.rule .cond{min-width:0;flex:1}.rule svg{color:#a4acb7;width:14px}.rule.mark{background:var(--tint)}.rules{margin:7px 0 0}.rules .cond small{display:block}.section{border-top:1px solid var(--line);padding-top:13px;margin-top:7px}.link{color:var(--accent);font-size:13px}.item{padding:11px 0;border-bottom:1px solid var(--line)}.item .row{justify-content:space-between}.item .detail{color:#bdc4cc;font-size:13px;margin:3px 0}.item .link{padding:3px}.info{color:#d4c3a6;border-left:2px solid #be945e;padding-left:11px;margin:10px 0;font-size:13px}footer{height:27px;flex:none;gap:16px;background:#121417;border-top:1px solid var(--line);padding:0 14px;color:#abb3bd;font-size:12px}footer svg{height:14px;margin-right:4px}.link svg{width:14px}dialog{background:var(--panel);border:1px solid #474d56;color:var(--fg);border-radius:8px;width:min(460px,92vw);padding:12px 16px;max-height:76dvh;box-shadow:0 22px 65px #0008}dialog::backdrop{background:#06070a8c}dialog .rule{padding:12px 7px}dialog input{width:100%;background:#141619;border:1px solid #495059;padding:8px;margin:10px 0;border-radius:4px}.mobile{display:none}.footImpact{border-top:1px solid var(--line);padding:8px 15px;min-height:49px;flex:none}.footImpact small{flex:1}.align{margin-left:auto}.now{color:var(--accent)}.section .row{flex-wrap:wrap}.hidden{display:none!important}
+@media(max-width:1000px){.workspace{grid-template-columns:minmax(0,1fr) 385px}.project,.sep{display:none}.source{font-size:14px}.ln{width:48px;margin-right:12px}.source .lens{margin-left:60px}header{gap:6px;padding:0 9px}.examples button{padding:4px 9px}.editorBottom{padding:7px}.line .go{left:1px}.tabs{gap:14px}.title,.content{padding-left:15px;padding-right:15px}}
+@media(max-width:760px){header{flex-wrap:wrap;gap:3px;height:auto;min-height:86px;padding:5px 10px}header strong{font-size:16px}.examples{order:5;width:100%;justify-content:stretch}.examples button{flex:1}.workspace{display:flex;flex-direction:column}.editor{flex:none;height:33%;min-height:110px;border-bottom:1px solid #50565c}aside{flex:1;min-height:0;border:none}.editor .bar{height:34px}.editorBottom,.crumb,.desktop{display:none}.mobile{display:inline-flex}.code{padding:3px 0 20px}.source{font-size:13px;line-height:1.6}.line{min-height:22px}.bar{height:37px;padding:0 10px;gap:5px}.title{padding:4px 14px 8px}.title h1{font-size:17px}.path{min-height:29px;padding:0 7px}.tabs{padding:0 14px;gap:18px}.tabs button{padding:6px 0}.content{padding:12px 14px}.footImpact{padding:3px 12px;min-height:36px}.workspace.full .editor{height:65%}footer{height:22px;font-size:11px}.rule{min-height:42px}button.icon{min-width:32px}.filter{margin-bottom:10px}.step{padding-bottom:12px}.step .jump{padding:5px 0}.title .jump{display:none}}
+@media(max-height:610px) and (max-width:760px){.workspace:not(.full) .editor{height:24%}.workspace.full aside{display:none}.workspace.full .editor{height:100%}.path,.footImpact,footer{display:none}}
+.step .row .jump,.title .jump{min-width:0}.title .row .type{flex:none}.title h1{min-width:0}.source .line .sym{white-space:pre}.rule .value{max-width:53%}.path button{font-family:var(--mono)}.tabs button{white-space:nowrap}.line .go{z-index:1}.editorBottom .mono{white-space:nowrap}.crumb{text-align:left}.editor .bar{min-width:0}.title .jump{word-break:break-word}.filetabs button{white-space:nowrap}.rule .cond{overflow-wrap:anywhere}.editor .code{overscroll-behavior:contain}.bar .toggle{white-space:nowrap}@media(max-width:420px){.ln{width:39px;margin-right:9px}.source .lens{margin-left:48px}.line .go{padding:1px}.line .go svg{width:12px}.title .row{gap:5px}.title h1{font-size:16px}.tabs{gap:10px}.tabs button{font-size:12px}.type{font-size:11px}.step{gap:8px}.step .jump{font-size:11px}.rule{flex-wrap:wrap}.rule .value{font-size:12px}}
+</style></head><body>
+<!--
+ISC License
+
+Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2022 as part of Feather (MIT). All other copyright (c) for Lucide are held by Lucide Contributors 2022.
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+-->
+<svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true"><symbol id="ic-waypoints" viewBox="0 0 24 24"><circle cx="12" cy="4.5" r="2.5" />
+  <path d="m10.2 6.3-3.9 3.9" />
+  <circle cx="4.5" cy="12" r="2.5" />
+  <path d="M7 12h10" />
+  <circle cx="19.5" cy="12" r="2.5" />
+  <path d="m13.8 17.7 3.9-3.9" />
+  <circle cx="12" cy="19.5" r="2.5" /></symbol>
+<symbol id="ic-folder-tree" viewBox="0 0 24 24"><path d="M20 10a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1h-2.5a1 1 0 0 1-.8-.4l-.9-1.2A1 1 0 0 0 15 3h-2a1 1 0 0 0-1 1v5a1 1 0 0 0 1 1Z" />
+  <path d="M20 21a1 1 0 0 0 1-1v-3a1 1 0 0 0-1-1h-2.9a1 1 0 0 1-.88-.55l-.42-.85a1 1 0 0 0-.92-.6H13a1 1 0 0 0-1 1v5a1 1 0 0 0 1 1Z" />
+  <path d="M3 5a2 2 0 0 0 2 2h3" />
+  <path d="M3 3v13a2 2 0 0 0 2 2h3" /></symbol>
+<symbol id="ic-history" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+  <path d="M3 3v5h5" />
+  <path d="M12 7v5l4 2" /></symbol>
+<symbol id="ic-rotate-ccw" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+  <path d="M3 3v5h5" /></symbol>
+<symbol id="ic-chevron-right" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6" /></symbol>
+<symbol id="ic-chevron-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6" /></symbol>
+<symbol id="ic-arrow-left" viewBox="0 0 24 24"><path d="m12 19-7-7 7-7" />
+  <path d="M19 12H5" /></symbol>
+<symbol id="ic-arrow-right" viewBox="0 0 24 24"><path d="M5 12h14" />
+  <path d="m12 5 7 7-7 7" /></symbol>
+<symbol id="ic-arrow-up-right" viewBox="0 0 24 24"><path d="M7 7h10v10" />
+  <path d="M7 17 17 7" /></symbol>
+<symbol id="ic-arrow-down-left" viewBox="0 0 24 24"><path d="M17 7 7 17" />
+  <path d="M17 17H7V7" /></symbol>
+<symbol id="ic-arrow-up-left" viewBox="0 0 24 24"><path d="M7 17V7h10" />
+  <path d="M17 17 7 7" /></symbol>
+<symbol id="ic-code-xml" viewBox="0 0 24 24"><path d="m18 16 4-4-4-4" />
+  <path d="m6 8-4 4 4 4" />
+  <path d="m14.5 4-5 16" /></symbol>
+<symbol id="ic-workflow" viewBox="0 0 24 24"><rect width="8" height="8" x="3" y="3" rx="2" />
+  <path d="M7 11v4a2 2 0 0 0 2 2h4" />
+  <rect width="8" height="8" x="13" y="13" rx="2" /></symbol>
+<symbol id="ic-file-code-2" viewBox="0 0 24 24"><path d="M4 22h14a2 2 0 0 0 2-2V7l-5-5H6a2 2 0 0 0-2 2v4" />
+  <path d="M14 2v4a2 2 0 0 0 2 2h4" />
+  <path d="m5 12-3 3 3 3" />
+  <path d="m9 18 3-3-3-3" /></symbol>
+<symbol id="ic-git-branch" viewBox="0 0 24 24"><line x1="6" x2="6" y1="3" y2="15" />
+  <circle cx="18" cy="6" r="3" />
+  <circle cx="6" cy="18" r="3" />
+  <path d="M18 9a9 9 0 0 1-9 9" /></symbol>
+<symbol id="ic-git-fork" viewBox="0 0 24 24"><circle cx="12" cy="18" r="3" />
+  <circle cx="6" cy="6" r="3" />
+  <circle cx="18" cy="6" r="3" />
+  <path d="M18 9v2c0 .6-.4 1-1 1H7c-.6 0-1-.4-1-1V9" />
+  <path d="M12 12v3" /></symbol>
+<symbol id="ic-layers" viewBox="0 0 24 24"><path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z" />
+  <path d="M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12" />
+  <path d="M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17" /></symbol>
+<symbol id="ic-list-filter" viewBox="0 0 24 24"><path d="M3 6h18" />
+  <path d="M7 12h10" />
+  <path d="M10 18h4" /></symbol>
+<symbol id="ic-route" viewBox="0 0 24 24"><circle cx="6" cy="19" r="3" />
+  <path d="M9 19h8.5a3.5 3.5 0 0 0 0-7h-11a3.5 3.5 0 0 1 0-7H15" />
+  <circle cx="18" cy="5" r="3" /></symbol>
+<symbol id="ic-square-function" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2" ry="2" />
+  <path d="M9 17c2 0 2.8-1 2.8-2.8V10c0-2 1-3.3 3.2-3" />
+  <path d="M9 11.2h5.7" /></symbol>
+<symbol id="ic-mouse-pointer-2" viewBox="0 0 24 24"><path d="M4.037 4.688a.495.495 0 0 1 .651-.651l16 6.5a.5.5 0 0 1-.063.947l-6.124 1.58a2 2 0 0 0-1.438 1.435l-1.579 6.126a.5.5 0 0 1-.947.063z" /></symbol>
+<symbol id="ic-focus" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3" />
+  <path d="M3 7V5a2 2 0 0 1 2-2h2" />
+  <path d="M17 3h2a2 2 0 0 1 2 2v2" />
+  <path d="M21 17v2a2 2 0 0 1-2 2h-2" />
+  <path d="M7 21H5a2 2 0 0 1-2-2v-2" /></symbol>
+<symbol id="ic-locate-fixed" viewBox="0 0 24 24"><line x1="2" x2="5" y1="12" y2="12" />
+  <line x1="19" x2="22" y1="12" y2="12" />
+  <line x1="12" x2="12" y1="2" y2="5" />
+  <line x1="12" x2="12" y1="19" y2="22" />
+  <circle cx="12" cy="12" r="7" />
+  <circle cx="12" cy="12" r="3" /></symbol>
+<symbol id="ic-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8" />
+  <path d="m21 21-4.3-4.3" /></symbol>
+<symbol id="ic-expand" viewBox="0 0 24 24"><path d="m21 21-6-6m6 6v-4.8m0 4.8h-4.8" />
+  <path d="M3 16.2V21m0 0h4.8M3 21l6-6" />
+  <path d="M21 7.8V3m0 0h-4.8M21 3l-6 6" />
+  <path d="M3 7.8V3m0 0h4.8M3 3l6 6" /></symbol>
+<symbol id="ic-minimize-2" viewBox="0 0 24 24"><polyline points="4 14 10 14 10 20" />
+  <polyline points="20 10 14 10 14 4" />
+  <line x1="14" x2="21" y1="10" y2="3" />
+  <line x1="3" x2="10" y1="21" y2="14" /></symbol>
+<symbol id="ic-corner-down-right" viewBox="0 0 24 24"><polyline points="15 10 20 15 15 20" />
+  <path d="M4 4v7a4 4 0 0 0 4 4h12" /></symbol>
+<symbol id="ic-arrow-right-left" viewBox="0 0 24 24"><path d="m16 3 4 4-4 4" />
+  <path d="M20 7H4" />
+  <path d="m8 21-4-4 4-4" />
+  <path d="M4 17h16" /></symbol>
+<symbol id="ic-braces" viewBox="0 0 24 24"><path d="M8 3H7a2 2 0 0 0-2 2v5a2 2 0 0 1-2 2 2 2 0 0 1 2 2v5c0 1.1.9 2 2 2h1" />
+  <path d="M16 21h1a2 2 0 0 0 2-2v-5c0-1.1.9-2 2-2a2 2 0 0 1-2-2V5a2 2 0 0 0-2-2h-1" /></symbol>
+<symbol id="ic-split" viewBox="0 0 24 24"><path d="M16 3h5v5" />
+  <path d="M8 3H3v5" />
+  <path d="M12 22v-8.3a4 4 0 0 0-1.172-2.872L3 3" />
+  <path d="m15 9 6-6" /></symbol>
+<symbol id="ic-tag" viewBox="0 0 24 24"><path d="M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z" />
+  <circle cx="7.5" cy="7.5" r=".5" fill="currentColor" /></symbol>
+<symbol id="ic-database" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="9" ry="3" />
+  <path d="M3 5V19A9 3 0 0 0 21 19V5" />
+  <path d="M3 12A9 3 0 0 0 21 12" /></symbol>
+<symbol id="ic-network" viewBox="0 0 24 24"><rect x="16" y="16" width="6" height="6" rx="1" />
+  <rect x="2" y="16" width="6" height="6" rx="1" />
+  <rect x="9" y="2" width="6" height="6" rx="1" />
+  <path d="M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3" />
+  <path d="M12 12V8" /></symbol>
+<symbol id="ic-rows-3" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2" />
+  <path d="M21 9H3" />
+  <path d="M21 15H3" /></symbol>
+<symbol id="ic-panel-right" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2" />
+  <path d="M15 3v18" /></symbol>
+<symbol id="ic-x" viewBox="0 0 24 24"><path d="M18 6 6 18" />
+  <path d="m6 6 12 12" /></symbol>
+<symbol id="ic-circle-check" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" />
+  <path d="m9 12 2 2 4-4" /></symbol>
+<symbol id="ic-circle-dashed" viewBox="0 0 24 24"><path d="M10.1 2.182a10 10 0 0 1 3.8 0" />
+  <path d="M13.9 21.818a10 10 0 0 1-3.8 0" />
+  <path d="M17.609 3.721a10 10 0 0 1 2.69 2.7" />
+  <path d="M2.182 13.9a10 10 0 0 1 0-3.8" />
+  <path d="M20.279 17.609a10 10 0 0 1-2.7 2.69" />
+  <path d="M21.818 10.1a10 10 0 0 1 0 3.8" />
+  <path d="M3.721 6.391a10 10 0 0 1 2.7-2.69" />
+  <path d="M6.391 20.279a10 10 0 0 1-2.69-2.7" /></symbol>
+<symbol id="ic-scan-line" viewBox="0 0 24 24"><path d="M3 7V5a2 2 0 0 1 2-2h2" />
+  <path d="M17 3h2a2 2 0 0 1 2 2v2" />
+  <path d="M21 17v2a2 2 0 0 1-2 2h-2" />
+  <path d="M7 21H5a2 2 0 0 1-2-2v-2" />
+  <path d="M7 12h10" /></symbol>
+<symbol id="ic-file-stack" viewBox="0 0 24 24"><path d="M21 7h-3a2 2 0 0 1-2-2V2" />
+  <path d="M21 6v6.5c0 .8-.7 1.5-1.5 1.5h-7c-.8 0-1.5-.7-1.5-1.5v-9c0-.8.7-1.5 1.5-1.5H17Z" />
+  <path d="M7 8v8.8c0 .3.2.6.4.8.2.2.5.4.8.4H15" />
+  <path d="M3 12v8.8c0 .3.2.6.4.8.2.2.5.4.8.4H11" /></symbol>
+<symbol id="ic-arrow-down-right" viewBox="0 0 24 24"><path d="m7 7 10 10" />
+  <path d="M17 7v10H7" /></symbol>
+<symbol id="ic-square-mouse-pointer" viewBox="0 0 24 24"><path d="M12.034 12.681a.498.498 0 0 1 .647-.647l9 3.5a.5.5 0 0 1-.033.943l-3.444 1.068a1 1 0 0 0-.66.66l-1.067 3.443a.5.5 0 0 1-.943.033z" />
+  <path d="M21 11V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h6" /></symbol>
+<symbol id="ic-arrow-up-down" viewBox="0 0 24 24"><path d="m21 16-4 4-4-4" />
+  <path d="M17 20V4" />
+  <path d="m3 8 4-4 4 4" />
+  <path d="M7 4v16" /></symbol>
+<symbol id="ic-arrow-right-from-line" viewBox="0 0 24 24"><path d="M3 5v14" />
+  <path d="M21 12H7" />
+  <path d="m15 18 6-6-6-6" /></symbol>
+<symbol id="ic-files" viewBox="0 0 24 24"><path d="M20 7h-3a2 2 0 0 1-2-2V2" />
+  <path d="M9 18a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h7l4 4v10a2 2 0 0 1-2 2Z" />
+  <path d="M3 7.6v12.8A1.6 1.6 0 0 0 4.6 22h9.8" /></symbol>
+<symbol id="ic-shield-check" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z" />
+  <path d="m9 12 2 2 4-4" /></symbol>
+<symbol id="ic-eye" viewBox="0 0 24 24"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0" />
+  <circle cx="12" cy="12" r="3" /></symbol>
+<symbol id="ic-crosshair" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" />
+  <line x1="22" x2="18" y1="12" y2="12" />
+  <line x1="6" x2="2" y1="12" y2="12" />
+  <line x1="12" x2="12" y1="6" y2="2" />
+  <line x1="12" x2="12" y1="22" y2="18" /></symbol>
+<symbol id="ic-type" viewBox="0 0 24 24"><polyline points="4 7 4 4 20 4 20 7" />
+  <line x1="9" x2="15" y1="20" y2="20" />
+  <line x1="12" x2="12" y1="4" y2="20" /></symbol>
+<symbol id="ic-list-tree" viewBox="0 0 24 24"><path d="M21 12h-8" />
+  <path d="M21 6H8" />
+  <path d="M21 18h-8" />
+  <path d="M3 6v4c0 1.1.9 2 2 2h3" />
+  <path d="M3 10v6c0 1.1.9 2 2 2h3" /></symbol>
+<symbol id="ic-zap" viewBox="0 0 24 24"><path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z" /></symbol>
+</svg>
+<header id="head"></header><main class="workspace" id="desk"><section class="editor" aria-label="示例源码"><div class="bar" id="files"></div><div class="crumb" id="crumb"></div><div class="code" id="code" tabindex="0"></div><div class="row editorBottom" id="edbar"></div></section><aside aria-label="Code Atlas 探索器"><div id="nav"></div><div id="result" class="scroll"></div><div id="impact" class="row footImpact"></div></aside></main><footer id="status"></footer><dialog id="pop"></dialog>
+<script>
+'use strict';
+const $=id=>document.getElementById(id),esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
+const I=name=>'<svg aria-hidden="true"><use href="#ic-'+name+'"/></svg>';
+const btn=(action,html,cls='',title='',extra='')=>'<button data-a="'+esc(action)+'" class="'+cls+'" '+(title?'title="'+esc(title)+'" aria-label="'+esc(title)+'"':'')+' '+extra+'>'+html+'</button>';
+const icon=(a,n,t,off=false,cls='')=>btn(a,I(n),'icon '+cls,t,off?'disabled':'');
+const samples={"card":["home/components/SummaryStatusCard.vue","<script setup lang=\"ts\">\nimport type { Variant } from '../services/summaryRules'\n\ndefineProps<{\n  [label|buttonLabel]: string\n  [disabled|buttonDisabled]: boolean\n  [variant|buttonVariant]: Variant\n  title: string\n  noteText?: string\n}>()\n\nconst emit = defineEmits<{\n  press: []\n}>()\n<\/script>\n\n<template>\n  <section class=\"status-card\">\n    <h3>{{ title }}</h3>\n    <p v-if=\"noteText\">{{ noteText }}</p>\n\n    <[element|button]\n      class=\"status-card__button\"\n      :class=\"'is-' + [variant|buttonVariant]\"\n      type=\"button\"\n      :disabled=\"[disabled|buttonDisabled]\"\n      @click=\"[press|emit('press')]\"\n    >\n      {{ [label|buttonLabel] }}\n    </button>\n  </section>\n</template>\n\n<style scoped>\n.status-card__button { width: 100%; }\n.is-primary { background: #29a988; }\n.is-secondary { border: 1px solid; }\n.is-disabled { opacity: .45; }\n</style>"],"panel":["home/components/LoanSummaryPanel.vue","<script setup lang=\"ts\">\nimport SummaryStatusCard from './SummaryStatusCard.vue'\nimport { computed } from 'vue'\nimport { buildPanel } from '../services/summaryRules'\nimport { useHomeAction } from '../composables/useHomeAction'\nimport type { Product } from '../../api/requests'\n\nconst props = defineProps<{ product: Product }>()\nconst panel = computed(() => [build|buildPanel](props.product))\nconst { onApply } = useHomeAction()\n\nfunction [handler|handleApply]() {\n  if (!panel.value.[disabled|buttonDisabled]) {\n    [apply|onApply](props.product)\n  }\n}\n<\/script>\n\n<template>\n  <SummaryStatusCard\n    :title=\"panel.status\"\n    :button-label=\"panel.[label|buttonLabel]\"\n    :button-variant=\"panel.[variant|buttonVariant]\"\n    :button-disabled=\"panel.[disabled|buttonDisabled]\"\n    @press=\"[handler|handleApply]\"\n  />\n</template>"],"rules":["home/services/summaryRules.ts","import type { Product } from '../../api/requests'\nexport type Variant = 'primary' | 'secondary' | 'disabled'\n\nconst [labels|labels] = {\n  reviewing: [reviewing|'Ver detalles'],\n  disbursing: [disbursing|'Ver detalles'],\n  rejected: [rejected|'Solicitar nuevamente'],\n  failed: [failed|'Ver detalles'],\n}\n\nexport function [build|buildPanel](product: Product) {\n  const status = product.[state|status]\n  const [change|canChange] = status === 'failed'\n    && product.[allow|allowModifyBankCard] === true\n  const [target|hasTarget] = Boolean(\n    product.[order|orderId] && product.appId && product.userId\n  )\n\n  const [label|buttonLabel] = [change|canChange]\n    ? [verify|'Verificar tarjeta']\n    : [labels|labels][[state|status]]\n  const [disabled|buttonDisabled] = [change|canChange]\n    ? ![target|hasTarget]\n    : status === 'rejected'\n  const [variant|buttonVariant]: Variant = status === 'failed'\n    ? 'primary'\n    : status === 'rejected' ? 'disabled' : 'secondary'\n\n  return { status, buttonLabel, buttonDisabled, buttonVariant }\n}"],"actions":["home/composables/useHomeAction.ts","import type { Product } from '../../api/requests'\nimport { fetchCards } from '../../api/requests'\n\nexport function useHomeAction() {\n  async function [apply|onApply](product: Product) {\n    if (product.[state|status] === 'rejected') return\n    if (product.status === 'failed'\n      && product.[allow|allowModifyBankCard]) {\n      const cards = await [cards|fetchCards](product.[order|orderId])\n      return openBankPicker(cards)\n    }\n    return [native|openOrderDetail](product.orderId)\n  }\n  return { onApply }\n}"],"api":["api/requests.ts","// 仅展示请求定义\nexport interface Product {\n  [state|status]: 'reviewing' | 'disbursing' | 'failed' | 'rejected'\n  [allow|allowModifyBankCard]: boolean\n  [order|orderId]: string\n  appId: string\n  userId: string\n}\nexport const [products|loadProducts] = () => post<Product[]>('/demo/products')\nexport const [cards|fetchCards] = (orderId: string) =>\n  post('/demo/cards', { orderId })\n\nexport interface Order {\n  [raw|repayAmt]: number\n  [coupon|afterCouponRepayAmount]?: number | null\n  couponAmount: number\n  [flag|extendFlag]: number\n}\nexport const [orders|loadOrder] = () => post<Order>('/demo/order')\nexport const [quote|loadQuote] = (orderId: string) =>\n  post('/demo/quote', { orderId })"],"detail":["detail/components/OrderDetail.vue","<script setup lang=\"ts\">\nimport { loadOrder, loadQuote } from '../../api/requests'\nimport { mapOrder } from '../services/orderMapping'\n\nconst props = defineProps<{ orderId: string }>()\nconst order = mapOrder(await [orders|loadOrder]())\n\nasync function [roll|openRollover]() {\n  if (!order.[support|supportsRollover]) return\n  const quote = await [quote|loadQuote](props.orderId)\n  showQuote(quote)\n}\n\nfunction confirmPayment() {\n  if (!order.[support|supportsRollover]) return\n  confirmQuote(props.orderId)\n}\n<\/script>\n\n<template>\n  <section class=\"order\">\n    <span>应还总金额</span>\n    <del v-if=\"order.showDiscount\">\n      {{ order.[original|originalAmount] }}\n    </del>\n    <strong>{{ order.[total|repaymentAmountText] }}</strong>\n\n    <button\n      v-if=\"order.[support|supportsRollover]\"\n      @click=\"[roll|openRollover]\"\n    >\n      [copy|查看展期方案]\n    </button>\n  </section>\n</template>"],"mapping":["detail/services/orderMapping.ts","import type { Order } from '../../api/requests'\n\nexport function mapOrder(data: Order) {\n  const amount = data.[coupon|afterCouponRepayAmount]\n    ?? data.[raw|repayAmt]\n  const showDiscount = data.couponAmount > 0\n    && [data.[raw|repayAmt], data.afterCouponRepayAmount,\n        data.couponAmount].every(n => n != null && n >= 0)\n\n  return {\n    [total|repaymentAmountText]: [format|formatAmount](amount),\n    [original|originalAmount]: formatAmount(data.[raw|repayAmt]),\n    showDiscount,\n    [support|supportsRollover]: Number(data.[flag|extendFlag]) === 1,\n  }\n}\n\nfunction [format|formatAmount](value: number) {\n  return '$ ' + value.toFixed(2)\n}"]};
+
+const scenarios={label:'首页按钮',total:'券后金额',support:'展期按钮'};
+const states={all:'全部状态',reviewing:'审核中',disbursing:'放款中',failed:'放款失败',rejected:'已拒绝'};
+const names={label:'buttonLabel',disabled:'buttonDisabled',variant:'buttonVariant',press:'press',element:'button',build:'buildPanel',state:'status',allow:'allowModifyBankCard',target:'hasTarget',change:'canChange',labels:'labels',handler:'handleApply',apply:'onApply',native:'openOrderDetail',cards:'fetchCards',products:'loadProducts',order:'orderId',orders:'loadOrder',quote:'loadQuote',format:'formatAmount',flag:'extendFlag',total:'repaymentAmountText',original:'originalAmount',raw:'repayAmt',coupon:'afterCouponRepayAmount',roll:'openRollover',support:'supportsRollover',copy:'查看展期方案',failed:'失败默认文案',reviewing:'审核中文案',disbursing:'放款中文案',rejected:'拒绝文案',verify:'换卡文案'};
+const spots={},lines={},fileName=f=>samples[f][0].split('/').at(-1);
+const marker=/\[(\w+)\|([^\]]+)\]/g;
+for(const [f,[,src]] of Object.entries(samples)){
+  lines[f]=src.split('\n').map((line,i)=>{
+    for(const [,k] of line.matchAll(marker))(spots[k]??=[]).push(f+':'+(i+1));
+    return line
+  })
+}
+const startOf=Object.fromEntries(Object.entries({label:'card',disabled:'card',variant:'card',press:'card',element:'card',total:'detail',support:'detail',roll:'detail',original:'detail',copy:'detail'}).map(([k,f])=>[k,spots[k].findLast(p=>p.startsWith(f+':'))]));
+const fn=['press','handler','apply','roll','native','cards','orders','quote','products','build','format'];
+const routes={
+ label:['按钮文案','按状态选择文案','rules:19','change labels'],disabled:['禁用条件','允许换卡时检查参数，其他情况检查拒绝状态','rules:22','change target state'],variant:['按钮样式','放款失败为 primary，已拒绝为 disabled，其余为 secondary','rules:25','state'],
+ element:['状态按钮','按钮绑定','card:22','label disabled variant press'],state:['主产品状态','产品响应中的 status 字段','api:3','products'],allow:['换卡权限','产品响应中的允许换卡标记','api:4','products'],order:['订单标识','主产品的订单编号','api:5','products'],target:['换卡参数','订单、应用和用户标识必须齐全','rules:15','order'],change:['允许换卡','状态为 failed，且允许修改银行卡','rules:13','state allow'],labels:['默认文案','按当前产品状态取值','rules:4','state'],build:['生成状态面板','从主产品构造文案、禁用条件和样式','rules:11','label disabled variant'],
+ press:['按钮点击','向父组件发出 press 事件','card:27','handler'],handler:['检查禁用状态','按钮未禁用时才转交操作','panel:12','disabled apply'],apply:['分派操作','已拒绝时终止，允许换卡时查卡，否则请求订单详情','actions:5','state allow cards native'],native:['原生订单详情','到达原生边界，无法确认是否打开成功','actions:12','order'],cards:['银行卡请求','POST /demo/cards · 参数 orderId','api:11','order'],products:['主产品数据','POST /demo/products','api:9','state allow order'],
+ total:['应还总金额','先取值，再格式化金额','mapping:11','coupon raw format'],coupon:['券后金额','优先取值，0 是有效金额','api:15','orders'],raw:['原始应还金额','订单详情的原金额','api:14','orders'],original:['划线原价','原金额格式化后展示','mapping:12','raw format'],format:['格式化','添加货币符号，保留两位小数','mapping:18',''],support:['展期资格','展期标记转成数字后等于 1','mapping:14','flag'],flag:['展期标记','来自订单详情，不是展期报价','api:17','orders'],copy:['按钮文案','文字直接写在模板里','detail:32',''],roll:['展期操作','先核对展期资格，再请求展期方案','detail:9','support quote'],quote:['展期详情','POST /demo/quote · 参数 orderId','api:21',''],orders:['订单详情','POST /demo/order','api:19','raw coupon flag']
+};
+const modeList={source:'看来源',uses:'看去向',run:'看执行',impact:'修改影响'};
+const rows=[['reviewing','审核中','Ver detalles','rules:5'],['disbursing','放款中','Ver detalles','rules:6'],['rejected','已拒绝','Solicitar nuevamente','rules:7'],['failed','放款失败 · 不可换卡','Ver detalles','rules:8'],['verify','放款失败 · 可换卡','Verificar tarjeta','rules:20']];
+for(const [k,l,v,p] of rows)routes[k]=[l,v,p,k==='verify'?'change':'state'];
+// 每个直接使用点拥有独立的位置，不能按显示的字符串合并。
+const uses={
+ label:[['panel:22','父组件传入文案','绑定 button-label'],['card:29','按钮文字','模板展示']],disabled:[['card:26','禁用按钮','控制浏览器点击'],['panel:13','操作前检查','禁止继续转交','handler']],variant:[['card:24','样式类名','只控制外观']],press:[['panel:25','接收 press','转交 handleApply','handler']],handler:[['panel:14','未禁用时调用','进入业务分支','apply']],change:[['rules:19','换卡文案','覆盖默认文案','label','failed'],['rules:22','可点击性','依据换卡目标判断','disabled','failed']],target:[['rules:23','禁用判断','缺少参数时禁用','disabled','failed']],allow:[['rules:14','是否允许换卡','参与文案和禁用判断','change','failed'],['actions:8','点击后选择动作','决定是否查询银行卡','apply','failed']],state:[['rules:21','默认文案','按状态取值','labels','shared'],['rules:13','换卡资格','只有失败时才可能换卡','change','failed'],['rules:24','拒绝后禁用','已拒绝','disabled','rejected'],['rules:25','样式选择','依赖所有状态','variant','shared'],['actions:6','提前返回','已拒绝','apply','rejected'],['actions:7','选择换卡动作','放款失败','cards','failed']],
+ raw:[['mapping:5','备用金额','券后金额缺失时使用','total'],['mapping:7','优惠展示判断','只参与判断，不提供优惠金额'],['mapping:12','划线原价','直接提供原始值','original']],coupon:[['mapping:4','应还金额','优先取值，0 也有效','total'],['mapping:7','优惠展示条件','检查金额有效性']],flag:[['mapping:14','判断展期资格','转换成数字再比较','support']],support:[['detail:29','按钮显示','模板条件'],['detail:10','打开弹窗前','无资格时停止','roll'],['detail:16','确认支付前','无资格时停止']],format:[['mapping:11','应还总金额','格式化最终取值','total'],['mapping:12','划线原价','格式化原金额','original']],total:[['detail:26','应还金额','页面展示']],roll:[['detail:30','按钮点击','调用展期函数']],quote:[['detail:11','获取报价','在资格检查之后','roll']],order:[['rules:16','换卡参数','需要订单号','target','failed'],['actions:9','查询银行卡','请求参数','cards','failed'],['actions:12','原生订单详情','跳转参数','native','shared']],labels:[['rules:21','默认值','未触发换卡覆盖时使用','label','shared']]
+};
+for(const [k] of rows)uses[k]=[[k==='verify'?'rules:20':'rules:21','按钮文案',routes[k][0],'label',k==='verify'?'failed':k]];
+const consumers=k=>uses[k]??spots[k].filter(p=>p!==routes[k][2]).map(p=>[p,'关联位置',names[k]]);
+const spot=k=>startOf[k]||routes[k][2];
+const link=p=>{const [f,n]=p.split(':');return btn('jump:'+p,fileName(f)+':'+n+I('arrow-up-right'),'jump','查看 '+fileName(f)+' 第 '+n+' 行')};
+const row=(title,value,a,mark=false)=>btn(a,'<span class="cond">'+esc(title)+'</span><span class="value">'+esc(value)+'</span>'+I('chevron-right'),'rule'+(mark?' mark':''));
+const branch=k=>row(routes[k][0],names[k],'focus:'+k);
+const step=(icon,title,p,body='')=>'<div class="step"><span class="node">'+I(icon)+'</span><div class="grow"><strong>'+esc(title)+'</strong><div>'+link(p)+'</div>'+body+'</div></div>';
+const note=t=>'<div class="detail">'+esc(t)+'</div>';
+let follow=false,openFiles=[],cursor={},stack=[],pos=-1,history=[],scenario='label',pane='';
+const cur=()=>stack[pos];
+function visit(k,root=false,at,mode){
+ const prev=cur(),scene=root?'all':prev.scene;
+ const trail=root?[]:prev.trail.map(t=>({...t}));const exists=trail.findIndex(x=>x.key===k);
+ if(exists>=0)trail.splice(exists);
+ const item={key:k,at:at||spot(k),scene,mode:mode||(fn.includes(k)?'run':['raw','coupon','state','allow','order','flag'].includes(k)?'uses':'source')};trail.push(item);
+ const entry={...item,scenario,trail,fold:false,deep:false};
+ stack.splice(pos+1);stack.push(entry);pos=stack.length-1;history.unshift(entry);render();
+}
+function recall(e){stack.splice(pos+1);stack.push(structuredClone(e));pos=stack.length-1;render()}
+function update(patch){Object.assign(cur(),patch);Object.assign(cur().trail.at(-1),patch);explorer()}
+function example(k,reset=false){if(reset){stack=[];history=[];pos=-1;follow=false}scenario=k;openFiles=k==='label'?['card','panel','rules']:['detail','mapping','api'];visit(k,true)}
+function selectCode(f,n,scroll=true){cursor={f,n:+n};if(!openFiles.includes(f))openFiles.push(f);paintCode(scroll)}
+function jump(p){selectCode(...p.split(':'))}
+const syntax=t=>t.split(/(\/\/.*|'[^']*'|"[^"\n]*"|\b(?:const|type|setup|defineProps|function|async|if|await|return|export|import|from|as|interface)\b|\b(?:true|false|number|string|boolean)\b|[<\/]\/?[\w-]+|[:@]?[\w-]+(?==))/g).map((x,i)=>i%2?'<span class="'+(x.startsWith('//')?'com':/^['"]/.test(x)?'string':/^[</]/.test(x)?'tag':/^(true|false|number|string|boolean)$/.test(x)?'bool':/^[:@]/.test(x)?'att':'kw')+'">'+esc(x)+'</span>':esc(x)).join('');
+function tokens(line,f,n){let out='',i=0;for(const m of line.matchAll(marker)){out+=syntax(line.slice(i,m.index))+btn('symbol:'+m[1]+':'+f+':'+n,esc(m[2]),'sym','探索 '+names[m[1]]);i=m.index+m[0].length}return out+syntax(line.slice(i))}
+const symbolAt=(f,n)=>[...lines[f][n-1].matchAll(marker)][0]?.[1];
+function paintCode(scroll=true){const {f,n}=cursor,code=$('code'),top=code.scrollTop,left=code.scrollLeft;
+ $('files').innerHTML=icon('tree','files','示例文件')+'<div class="filetabs grow">'+openFiles.map(k=>btn('file:'+k,'<span class="lang '+(k==='card'||k==='panel'||k==='detail'?'vue">V':'">TS')+'</span>'+fileName(k),k===f?'current':'',samples[k][0])).join('')+'</div>'+btn('size',I('expand'),'mobile icon','切换源码高度');
+ const tab=document.querySelector('.filetabs .current');tab.parentNode.scrollLeft=tab.offsetLeft-tab.parentNode.offsetLeft-10;
+ $('crumb').innerHTML=['src',...samples[f][0].split('/')].join(I('chevron-right'));
+ code.innerHTML='<div class="source">'+lines[f].map((l,i)=>{const a=i+1,k=symbolAt(f,a);return (k==='element'?btn('symbol:element:'+startOf.element,I('scan-line')+'探索按钮','lens'):'')+'<div data-line="'+a+'" class="line '+(a===n?'here':'')+'">'+(k?btn('symbol:'+k+':'+f+':'+a,I('waypoints'),'go','探索第 '+a+' 行'):'')+'<span class="ln">'+a+'</span><span>'+tokens(l,f,a)+'</span></div>'}).join('')+'</div>';
+ const hit=code.querySelector('.here');if(scroll){code.scrollTop=hit.offsetTop-code.clientHeight*.53;const sym=hit.querySelector('.sym');code.scrollLeft=sym?Math.max(0,sym.offsetLeft+sym.offsetWidth-code.clientWidth+34):0}else{code.scrollTop=top;code.scrollLeft=left}
+ const k=symbolAt(f,n);$('edbar').innerHTML=I('focus')+'<span class="mono grow" style="overflow:hidden;text-overflow:ellipsis">'+(k?names[k]:fileName(f)+':'+n)+'</span>'+btn('current',I('waypoints')+'探索此处','cta','探索当前行',k?'':'disabled');
+ $('status').innerHTML='<span class="teal">'+I('circle-check')+'本地示例</span><span class="grow">只读</span><span>行 '+n+'</span><span>'+(f==='card'||f==='panel'||f==='detail'?'Vue':'TypeScript')+'</span><span class="desktop">UTF-8</span>';
+}
+function view(k){const e=cur(),sc=e.scene,r=routes[k];const applicable=k==='label'||k==='disabled'||k==='variant'||k==='labels'||k==='apply';let html=applicable?'<div class="row filter">'+I('list-filter')+'业务场景<select aria-label="业务场景" class="'+(sc!=='all'?'filtered':'')+'" id="filter">'+Object.entries(states).map(([id,t])=>'<option value="'+id+'" '+(id===sc?'selected':'')+'>'+t+'</option>').join('')+'</select>'+(sc!=='all'?btn('clear','清除','link'):'')+'</div>':'';
+ if(k==='element')return '<div class="eyebrow">按钮绑定</div>'+r[3].split(' ').map(branch).join('');
+ if(['label','disabled','variant'].includes(k)){
+  const n=+spots[k].find(p=>p.startsWith('panel:')).split(':')[1];
+  html+='<div class="trail">'+step('layers','父组件传入','panel:'+n,btn('fold',I(e.fold?'chevron-down':'chevron-right')+'中间传递 · 2 步','fold')+(e.fold?'<div class="subline">组件属性 '+link(spots[k][0])+'<br>接收面板对象 '+link('panel:9')+'</div>':''));
+  const subset=rows.filter(([id])=>sc==='all'||sc===(id==='verify'?'failed':id));let table='';
+  if(k==='label')table=subset.map(([id,l,v,p])=>row(l,v,'jump:'+p,cursor.f+':'+cursor.n===p)).join('');
+  if(k==='variant')table=subset.filter(([id])=>id!=='verify').map(([id,l])=>row(states[id],id==='failed'?'primary':id==='rejected'?'disabled':'secondary','jump:rules:25')).join('');
+  if(k==='disabled')table=subset.map(([id,l])=>id==='verify'?row('可换卡 · 参数齐全','可点击','focus:target')+row('可换卡 · 参数缺失','禁用','focus:target'):row(l,id==='rejected'?'禁用':'可点击','jump:rules:24')).join('');
+  html+=step('git-branch',r[0]+'规则',r[2],'<div class="rules">'+table+'</div>');
+  const more=(sc==='all'||sc==='failed')&&k!=='variant';
+  return html+step('split','判断依据','rules:12',branch('state')+(more?branch('allow'):'')+(more&&k==='disabled'?branch('target'):''))+'</div>';
+ }
+ if(k==='total')return '<div class="trail">'+step('split','优先取券后金额','mapping:4',note('即使金额为 0，也使用券后金额。')+branch('coupon'))+step('git-branch','缺失时取原金额','mapping:5',note('仅在券后金额为 null 或 undefined 时使用。')+branch('raw'))+step('square-function','格式化后展示','mapping:11',branch('format'))+step('database','POST /demo/order','api:19')+'</div>';
+ if(k==='press'||k==='handler')return '<div class="trail">'+(k==='press'?step('mouse-pointer-2','发出 press','card:27',note('父组件接收事件')+link('panel:25')):'')+step('git-branch','检查按钮是否禁用','panel:13',branch('disabled'))+step('route','允许操作时继续','panel:14',branch('apply'))+'</div>';
+ if(k==='apply')return html+((sc==='all'||sc==='rejected')?step('git-branch','已拒绝 · 终止','actions:6'):'')+((sc==='all'||sc==='failed')?step('database','放款失败且允许换卡','actions:8',branch('cards')):'')+(sc!=='rejected'?step('arrow-up-right','其他可点击状态','actions:12',branch('native')):'');
+ if(k==='roll')return step('git-branch','无展期资格则终止','detail:10',branch('support'))+step('database','请求展期方案','detail:11',branch('quote'));
+ if(k==='labels')return html+rows.filter(([id])=>id!=='verify'&&(sc==='all'||id===sc)).map(([id,l,t,p])=>row(l,t,'jump:'+p)).join('');
+ return html+step(k==='native'?'circle-dashed':'file-code-2',r[0],r[2],note(r[1]))+(k==='native'?'<p class="info">分析止于原生调用，后续行为未知。</p>':'')+(r[3]?'<div class="eyebrow">关联位置</div>'+r[3].split(' ').map(branch).join(''):'')+(k==='support'?'<div class="section">'+branch('roll')+branch('copy')+'</div>':'');
+}
+function impactView(k,impact){const e=cur(),all=consumers(k),filtered=e.scene!=='all'&&impact;
+ const card=([p,l,t,key])=>'<div class="item"><div class="row"><b>'+esc(l)+'</b>'+(key?btn('focus:'+key,'继续追踪'+I('chevron-right'),'link'):'')+'</div>'+note(t)+link(p)+'</div>';
+ let html='<div class="eyebrow">'+(impact?'直接影响':'关联使用')+' · '+all.length+' 处</div>';
+ if(!all.length)return html+note('当前示例范围内未收录其他使用位置。');
+ if(filtered){for(const [title,test] of [['当前场景 · '+states[e.scene],x=>x===e.scene],['当前场景之外',x=>x&&x!==e.scene&&x!=='shared'],['多场景共用',x=>x==='shared'],['场景归属未确定',x=>!x]]){const list=all.filter(x=>test(x[4]));if(list.length)html+='<h4>'+title+'</h4>'+list.map(card).join('')}}else html+=all.map(card).join('');
+ if(impact){html+='<div class="section">'+btn('deep',I(e.deep?'chevron-down':'chevron-right')+(e.deep?'收起影响路径':'展开影响路径'),'link')+'</div>';if(e.deep){html+=all.map(([p,l,,key])=>{const more=key?consumers(key):[];return '<div class="subline">'+esc(names[k])+' → '+esc(l)+'<br>'+link(p)+(more.length?more.map(([p2,l2])=>'<div class="subline">'+esc(l2)+'<br>'+link(p2)+'</div>').join(''):'')+'</div>'}).join('');html+='<p class="info">示例范围内的已知路径，未覆盖外部调用。</p>'}}
+ return html;
+}
+function explorer(){const e=cur(),k=e.key;const exec=fn.includes(k);const path=e.trail.map((t,i)=>btn('trail:'+i,esc(names[t.key]),i===e.trail.length-1?'now':'')).join(I('chevron-right'));
+ $('nav').innerHTML='<div class="bar">'+I('waypoints')+'<b>探索器</b><span class="grow"></span>'+btn('follow','<span class="switch"></span>跟随光标','toggle','跟随光标','role="switch" aria-checked="'+follow+'"')+icon('back','arrow-left','后退',pos===0)+icon('forward','arrow-right','前进',pos===stack.length-1)+icon('history','history','探索历史')+'</div><div class="path">'+path+'</div><div class="title"><div class="row"><h1>'+esc(names[k])+'</h1><span class="type">'+(exec?'事件 / 函数':routes[k][0])+'</span><span class="grow"></span>'+icon('locate','locate-fixed','定位探索起点')+'</div>'+link(e.at)+'</div><div class="tabs">'+[exec?'run':'source','uses','impact'].map(m=>btn('mode:'+m,I({source:'arrow-up-left',uses:'arrow-down-right',impact:'network',run:'workflow'}[m])+modeList[m],e.mode===m?'on':'','','aria-pressed="'+(e.mode===m)+'"')).join('')+'</div>';
+ const pathEl=document.querySelector('.path');pathEl.scrollLeft=pathEl.scrollWidth;
+ const showScene=e.scene!=='all'&&!['label','variant','disabled','labels','apply'].includes(k);
+ $('result').innerHTML='<div class="content">'+((showScene||e.mode==='impact'&&e.scene!=='all')?btn('clear',states[e.scene]+I('x'),'active','清除场景'):'')+(['impact','uses'].includes(e.mode)?impactView(k,e.mode==='impact'):view(k))+'</div>';$('result').scrollTop=0;
+ $('impact').innerHTML=I('git-fork')+'<small>示例内 · '+consumers(k).length+' 处关联位置</small>'+btn(e.mode==='impact'?'default':'mode:impact',(e.mode==='impact'?'返回路径':'查看影响')+I('chevron-right'),'link');
+}
+function render(){const e=cur();scenario=e.scenario;
+ $('head').innerHTML='<strong>'+I('waypoints')+'Code Atlas</strong><small>交互原型</small><span class="sep"></span><span class="project">'+I('folder-tree')+' demo-app</span><span class="grow"></span><div class="examples">'+Object.entries(scenarios).map(([k,n])=>btn('scene:'+k,n,k===scenario?'picked':'','','aria-pressed="'+(k===scenario)+'"')).join('')+'</div><span class="grow"></span>'+icon('reset','rotate-ccw','重置演示');
+ jump(e.at);explorer()
+}
+function dialog(title,content){$('pop').innerHTML='<div class="row"><b class="grow">'+title+'</b>'+icon('close','x','关闭')+'</div>'+content;$('pop').showModal()}
+function act(a){const [op,v,f,n]=a.split(':');if($('pop').open)$('pop').close();const e=cur();switch(op){
+ case 'scene':example(v);break;
+ case 'reset':example('label',true);break;
+ case 'size':$('desk').classList.toggle('full');paintCode();break;
+ case 'jump':{const y=$('result').scrollTop;selectCode(v,f);explorer();$('result').scrollTop=y;break}
+ case 'locate':jump(e.at);break;
+ case 'symbol':visit(v,true,f+':'+n);break;
+ case 'current':{const k=symbolAt(cursor.f,cursor.n);if(k)visit(k,true,cursor.f+':'+cursor.n);break}
+ case 'focus':visit(v);break;
+ case 'mode':update({mode:v,deep:false});break;
+ case 'default':update({mode:fn.includes(e.key)?'run':'source'});break;
+ case 'clear':update({scene:'all'});break;
+ case 'fold':update({fold:!e.fold});break;
+ case 'deep':{const y=$('result').scrollTop;update({deep:!e.deep});$('result').scrollTop=y;break}
+ case 'back':if(pos>0){pos--;render()}break;
+ case 'forward':if(pos+1<stack.length){pos++;render()}break;
+ case 'trail':recall({...e,...e.trail[v],trail:e.trail.slice(0,+v+1)});break;
+ case 'follow':follow=!follow;explorer();break;
+ case 'tree':dialog('示例文件',Object.entries(samples).map(([k,[p]])=>btn('file:'+k,I('file-code-2')+esc(p),'rule')).join(''));break;
+ case 'file':selectCode(v,lines[v].findIndex(l=>l.includes('|'))+1);break;
+ case 'history':dialog('本次探索 · '+history.length,history.map((h,i)=>btn('recall:'+i,'<span class="cond">'+h.trail.map(t=>esc(names[t.key])).join(' › ')+'<small>'+scenarios[h.scenario]+' · '+states[h.scene]+' · '+modeList[h.mode]+'</small></span>'+I('chevron-right'),'rule')).join(''));break;
+ case 'recall':recall(history[v]);break;
+}}
+function activateLine(n){const k=symbolAt(cursor.f,n);if(follow&&k)visit(k,true,cursor.f+':'+n);else selectCode(cursor.f,n,false)}
+document.addEventListener('click',ev=>{const a=ev.target.closest('[data-a]');if(a){act(a.dataset.a);return}const line=ev.target.closest('[data-line]');if(line)activateLine(+line.dataset.line)});
+document.addEventListener('contextmenu',ev=>{const l=ev.target.closest('[data-line]');if(!l)return;ev.preventDefault();const n=l.dataset.line,items=[...lines[cursor.f][n-1].matchAll(marker)];dialog('源码 · 行 '+n,items.length?items.map(([,k])=>btn('symbol:'+k+':'+cursor.f+':'+n,I('waypoints')+'探索 '+esc(names[k]),'rule')).join(''):note('这行未提供示例路径。'))});
+$('result').onchange=e=>{if(e.target.id==='filter')update({scene:e.target.value})};
+document.addEventListener('keydown',ev=>{if($('pop').open||ev.target.tagName==='SELECT')return;if(ev.altKey&&ev.key==='Enter'){ev.preventDefault();act('current')}else if(ev.target===$('code')&&['ArrowUp','ArrowDown'].includes(ev.key)){ev.preventDefault();activateLine(Math.max(1,Math.min(lines[cursor.f].length,cursor.n+(ev.key==='ArrowUp'?-1:1))));$('code').querySelector('.here').scrollIntoView({block:'nearest'})}});
+let frame;
+window.addEventListener('resize',()=>{
+  cancelAnimationFrame(frame);
+  frame=requestAnimationFrame(()=>paintCode());
+});
+example('label');
+
+</script></body></html>
