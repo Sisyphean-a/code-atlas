@@ -2,6 +2,22 @@
 
 VSCode 本地预览版。安装 VSIX 和 Vue - Official，打开含 tsconfig.json 的 Vue 3 工作区。将光标放在模板的文案属性上，执行“Code Atlas: 探索文案来源”（Alt+Enter）。在资源管理器的 Code Atlas 视图使用筛选、跳转和历史。
 
-范围：直接导入的 Vue 单文件组件、模板中的简单属性绑定、TypeScript 对象文案表与条件覆盖。显示的是源码候选，不是运行时观测。未覆盖自动注册、动态组件或所有状态组合。
+范围：直接导入的 Vue 单文件组件、模板中的简单属性绑定、TypeScript 对象文案表与条件覆盖，本地 computed 的选项查找与空值默认文案，以及部分 computed 数组文案（map、find 和同文件 switch 返回值）。显示的是源码候选，不是运行时观测。未覆盖自动注册、动态组件或所有状态组合。
+
+## 深度追踪：DeepSeek 或兼容服务
+
+在 VSCode 用户设置中搜索 codeAtlas。使用 DeepSeek 官方服务时，基础地址填 https://api.deepseek.com，模型 ID 用服务商当前提供的 Chat Completions 模型名。自定义 HTTPS 地址可以包含代理路径、/v1 或完整 /chat/completions；插件只在缺少时追加 /chat/completions。模型名留空时不启动追踪。基础地址留空仍连接 127.0.0.1 上的 codeAtlas.port（默认 11434）。
+
+1. 在命令面板运行“Code Atlas: 设置 API Key”。密钥按最终接口地址存入 VSCode SecretStorage，不写进 settings.json。更换域名或路径后需对新地址设置密钥。清除时先切换至对应地址，再运行“Code Atlas: 清除当前地址的 API Key”。
+2. 在 Vue 模板按 Alt+Enter 获取本地路径。点望远镜，选择要追踪的父级传值或其他起点。选定后直接向配置的模型发送相关源码片段，不再弹出授权确认；取消选择或只用普通探索不会请求模型。未设置密钥时，线上服务仍需输入 API Key。
+3. 仅在获准外发当前工程相关源码时使用线上服务。一次追踪最多 6 次请求，后续会携带前面的对话和定义或引用附近的源码，可能含敏感信息并产生费用。插件不跟随重定向，不执行模型生成的命令。结果在“AI 推断”中单独展示，请点击源码核对。模型需要能按提示返回 JSON。
+
+面板按场景展示文案。长内容自动换行，点击“详细说明”或“取值条件”展开，点击下方文件名跳到源码。“尚未确认”表示当前证据不足，和语言服务报错是两回事。
+
+仅支持受信任的本地工作区。本地模型若转发请求，也需要核实其隐私策略。
+
+命令面板执行“Code Atlas: 查看追踪日志”，按编号查看每次深度追踪的系统提示词、各轮新增上下文、模型原文、结束原因、工具查询和错误。日志包含源码片段，分享前请脱敏；可在输出面板清空。
+
+在设置中搜索 codeAtlas.reasoningEffort。默认沿用服务商配置。DeepSeek 原生关闭思考选 disabled，兼容接口可按其支持范围选 none 或 low。codeAtlas.maxTokens 默认 4096，限制每次输出。日志记录实际发送的选项和服务端报告的用量。
 
 使用 Node.js 22.19+：npm ci、npm test、npm run pack。产物为 dist/code-atlas.vsix。

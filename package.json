@@ -3,7 +3,7 @@
   "displayName": "Code Atlas",
   "description": "在 Vue 模板中追踪文案来源与场景分支",
   "publisher": "code-atlas-local",
-  "version": "0.1.0",
+  "version": "0.2.11",
   "private": true,
   "engines": {
     "vscode": "^1.100.0"
@@ -16,7 +16,43 @@
     "onLanguage:vue"
   ],
   "contributes": {
+    "configuration": {
+      "title": "Code Atlas",
+      "properties": {
+        "codeAtlas.baseUrl": {
+          "type": "string",
+          "default": "",
+          "scope": "application",
+          "description": "DeepSeek：https://api.deepseek.com；也可填写兼容 Chat Completions 的 HTTPS 基础地址（可含 /v1）。留空使用原本机服务。"
+        },
+        "codeAtlas.reasoningEffort": {
+          "type": "string", "scope": "application", "default": "default",
+          "enum": ["default", "disabled", "none", "minimal", "low", "medium", "high", "max"],
+          "enumDescriptions": ["由服务商决定，不发送思考参数", "关闭思考，DeepSeek 原生 thinking.type", "关闭思考，兼容接口 reasoning_effort", "最低", "低，优先速度", "中", "高", "最大，需模型支持"],
+          "description": "深度追踪的思考等级。兼容接口使用 reasoning_effort；不同模型支持的选项不同。"
+        },
+        "codeAtlas.maxTokens": {"type":"integer","scope":"application","minimum":256,"maximum":65536,"default":4096,"description":"单次请求的 max_tokens 输出上限，可能包含推理消耗。"},
+        "codeAtlas.model": {
+          "type": "string",
+          "default": "",
+          "scope": "application",
+          "description": "服务商提供的模型 ID，留空不启用深度追踪。"
+        },
+        "codeAtlas.port": {
+          "type": "integer",
+          "default": 11434,
+          "minimum": 1,
+          "maximum": 65535,
+          "scope": "application",
+          "description": "本机 127.0.0.1 的 Chat Completions 端口。"
+        }
+      }
+    },
     "commands": [
+      { "command": "codeAtlas.setApiKey", "category": "Code Atlas", "title": "设置 API Key" },
+      { "command": "codeAtlas.clearApiKey", "category": "Code Atlas", "title": "清除当前地址的 API Key" },
+      { "command": "codeAtlas.showTraceLog", "category": "Code Atlas", "title": "查看追踪日志" },
+      { "command": "codeAtlas.deepTrace", "category": "Code Atlas", "title": "深度追踪", "icon": "$(telescope)" },
       {
         "command": "codeAtlas.explore",
         "title": "探索文案来源",
@@ -57,6 +93,7 @@
     "views": {
       "explorer": [
         {
+          "type": "webview",
           "id": "codeAtlas.paths",
           "name": "Code Atlas",
           "visibility": "collapsed",
@@ -73,6 +110,7 @@
         }
       ],
       "view/title": [
+        { "command": "codeAtlas.deepTrace", "when": "view == codeAtlas.paths", "group": "navigation@0" },
         {
           "command": "codeAtlas.back",
           "when": "view == codeAtlas.paths",
