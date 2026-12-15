@@ -56,14 +56,17 @@ export function activate(ctx:v.ExtensionContext){
   function draw(){
     if(!current||!result)return
     const scene=current.scene
-    const groups=groupFindings(visible(result.rows,scene))
     const sections:Section[]=[]
     if(inferred.length){
       const entries=inferred.map(r=>({...sourceItem(r,r.text),role:r.role}))
       const keySteps=entries.filter(e=>e.role!=='pass')
       sections.push({title:traceIntent(current.source,result.rows[0].offset),expanded:true,inferred:true,conclusion,entries:keySteps.length?keySteps:entries})
       if(keySteps.length&&keySteps.length<entries.length)sections.push({title:'完整传递路径',expanded:false,inferred:true,entries})
+      const warnings=result.warnings.filter(w=>w!=='已找到传值关系，尚未解析出固定文案。')
+      display(current.prop+(scene?' · '+scene:''),warnings.join('\n'),sections,gap)
+      return
     }
+    const groups=groupFindings(visible(result.rows,scene))
     for(const [name,values] of groups.scenes){
       const decision=values[0].guards?.[0]
       const pair=values.length===2 && decision && values[1].guards?.[0]==='!('+decision+')'
@@ -105,6 +108,12 @@ export function activate(ctx:v.ExtensionContext){
     }catch(error){if(id===generation)display(e.prop,'无法完成查询：'+String(error))}
   }
   function remember(e:Entry){if(current)past.push(current);future.length=0;history.push(e);current=e}
+  async function exploreAndTrace(e:Entry){
+    const rows=await run(e)
+    if(!rows)return
+    await v.commands.executeCommand(ns+'deepTrace')
+    return rows
+  }
   function command(name:string,fn:(...args:any[])=>unknown){sub.push(v.commands.registerCommand(ns+name,fn))}
   command('explore',async (uri?:v.Uri,pos?:v.Position)=>{
     const editor=v.window.activeTextEditor
@@ -117,7 +126,7 @@ export function activate(ctx:v.ExtensionContext){
       ? selection : d.getWordRangeAtPosition(col===undefined?p:p.with(p.line,col),/[A-Za-z_$][\w$]*/g)
     if(!range)return v.window.showWarningMessage('请把光标放在 {{ 文案变量 }} 内，或选中变量名后重试。')
     const e={d:d.uri,prop:d.getText(range),offset:d.offsetAt(range.start),source:d.getText()}
-    remember(e);return run(e)
+    remember(e);return exploreAndTrace(e)
   })
   command('jump',async (row:Finding,id:number)=>{
     if(!current||!result||id!==generation)return
@@ -147,7 +156,7 @@ export function activate(ctx:v.ExtensionContext){
     const pick=await v.window.showQuickPick(history.slice().reverse().map(e=>({label:e.prop,description:e.scene??'全部场景',detail:e.focus?.uri??e.d.toString(),e})),{title:'本次探索'})
     if(pick){remember(pick.e);return restore(pick.e)}
   })
-  command('refresh',()=>current&&run(current))
+  command('refresh',()=>{const e=current;return e&&exploreAndTrace(e)})
   function endpoint(){
     const c=v.workspace.getConfiguration('codeAtlas')
     try{return chatEndpoint(c.get<string>('baseUrl',''),c.get<number>('port',11434))}
@@ -271,10 +280,4 @@ export function activate(ctx:v.ExtensionContext){
   sub.push(watcher,watcher.onDidCreate(invalidate),watcher.onDidChange(invalidate),watcher.onDidDelete(invalidate),v.workspace.onDidChangeTextDocument(e=>{
     if(e.contentChanges.length&&v.workspace.getWorkspaceFolder(e.document.uri)&&['typescript','vue','json','jsonc'].includes(e.document.languageId))invalidate(e.document.uri)
   }))
-  sub.push(v.languages.registerCodeLensProvider({language:'vue',scheme:'file'},{provideCodeLenses(d){
-    return Array.from(d.getText().matchAll(/\{\{\s*([A-Za-z_$][\w$]*)\s*\}\}/g),m=>{
-      const p=d.positionAt(m.index!+m[0].indexOf(m[1]))
-      return new v.CodeLens(new v.Range(p,p),{title:'$(search) 探索 '+m[1],command:ns+'explore',arguments:[d.uri,p]})
-    })
-  }}))
 }
