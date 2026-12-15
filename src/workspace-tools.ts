@@ -1,6 +1,7 @@
 import * as v from 'vscode'
 import path from 'node:path'
 import {inScope,inDocScope,symbolColumn,type Evidence,type AgentTools} from './agent'
+import {searchWithRipgrep} from './file-search'
 import {key,locations} from './vscode-api'
 
 export type WorkspaceToolsHost = {
@@ -145,6 +146,31 @@ export function createWorkspaceTools({root,signal,log,progress}:WorkspaceToolsHo
       let prefix=''
       if(filter&&filter.trim()&&filter.trim()!=='.')prefix=cleanPath(filter)
       progress.report({message:'搜索：'+query})
+      const rg=await searchWithRipgrep(rootPath,query.trim(),prefix,signal)
+      if(rg){
+        const dirty=new Map<string,v.TextDocument>()
+        for(const d of v.workspace.textDocuments){
+          if(!d.isDirty||d.uri.scheme!=='file')continue
+          const rel=relPath(d.uri)
+          if(!rel||rel.startsWith('..')||path.isAbsolute(rel)||!/\.(vue|tsx?|jsx?)$/i.test(rel))continue
+          if(prefix&&rel!==prefix&&!rel.startsWith(prefix+'/'))continue
+          if(rel.split('/').some(s=>s.startsWith('.')||s==='node_modules'))continue
+          dirty.set(rel,d)
+        }
+        let hits=rg.hits.filter(hit=>!dirty.has(hit.path))
+        for(const [rel,d] of dirty){
+          const lines=d.getText().split(/\r?\n/)
+          for(let i=0;i<lines.length;i++){
+            if(!lines[i].toLowerCase().includes(q))continue
+            hits.push({path:rel,line:i+1,text:lines[i].trim().slice(0,240)})
+          }
+        }
+        hits.sort((a,b)=>a.path===b.path?a.line-b.line:a.path.localeCompare(b.path))
+        let truncated=rg.truncated
+        if(hits.length>40){hits=hits.slice(0,40);truncated=true}
+        log('搜索 '+query+(prefix?' · '+prefix:'')+'（rg）→ '+hits.length+' 处'+(truncated?'（已截断）':''))
+        return {hits,truncated}
+      }
       const hits:{path:string;line:number;text:string}[]=[]
       let truncated=false
       for(const file of await sourceFiles()){
@@ -160,7 +186,7 @@ export function createWorkspaceTools({root,signal,log,progress}:WorkspaceToolsHo
         }
         if(truncated)break
       }
-      log('搜索 '+query+(prefix?' · '+prefix:'')+' → '+hits.length+' 处'+(truncated?'（已截断）':''))
+      log('搜索 '+query+(prefix?' · '+prefix:'')+'（内置）→ '+hits.length+' 处'+(truncated?'（已截断）':''))
       return {hits,truncated}
     },
     async read(filePath,startLine,endLine){
