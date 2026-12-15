@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import {createServer} from 'node:http'
 import {once} from 'node:events'
 import path from 'node:path'
-import {inScope,inDocScope,chatEndpoint,chatModel,generationParams,trace,symbolColumn,type Evidence,type AgentTools} from '../src/agent'
+import {inScope,inDocScope,trace,symbolColumn,type Evidence,type AgentTools} from '../src/agent'
+import {chatEndpoint,chatModel,generationParams} from '../src/model'
 import {traceIntent,handlerInfo,returnedHandler} from '../src/analysis'
 
 const start:Evidence={uri:'file:///demo/src/Page.vue',path:'src/Page.vue',offset:12,line:5,snippet:'5: {{ label }}'}

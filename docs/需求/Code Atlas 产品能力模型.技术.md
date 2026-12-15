@@ -28,6 +28,8 @@
 
 0.3.4 识别工作区内 `.codestable/requirements/CONTEXT.md` 及与当前包匹配的 `requirements/contexts/*.md`（按文件名前缀或 frontmatter 的 `code-paths` 匹配），把路径加入追踪上下文供模型按需只读查看；无文档时跳过，`.codestable/requirements` 与 `.codestable/architecture` 下 Markdown 只作为业务背景资料。
 
+0.3.5 重构源码模块边界：拆分分析与值规则、模型客户端与 Agent 循环、本地探索与 VSCode 只读工具、面板与扩展装配；外部交互、命令和追踪协议不变。
+
 0.2.3 把已核验的父级传参与子组件使用处作为同一分支的初始证据。首轮只加入所选父绑定及使用处的上下文，不按事件文本或组件名猜测；两处均受工作区范围检查。
 
 ## 先用一次修改检验模型

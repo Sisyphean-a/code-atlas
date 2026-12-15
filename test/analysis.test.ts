@@ -1,6 +1,7 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {exportedFunction,localComputed,lookupResult,collectionRules,collectionSource,requiredProps,bindings,rules,visible,interpolation,groupFindings} from '../src/analysis'
+import {requiredProps,bindings,visible,interpolation,groupFindings} from '../src/analysis'
+import {exportedFunction,localComputed,lookupResult,collectionRules,collectionSource,rules} from '../src/value-rules'
 
 test('插值内空白、括号、变量及行尾都指向同一文案，空行不串选',()=>{
   const line='  {{ buttonLabel }}'
