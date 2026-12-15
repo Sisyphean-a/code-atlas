@@ -2,10 +2,11 @@ import * as v from 'vscode'
 import path from 'node:path'
 import {renderPanel,type Section} from './panel'
 import {chatEndpoint,chatModel,generationParams} from './model'
-import {trace,type TraceRole} from './agent'
+import {trace,type Evidence,type TraceRole} from './agent'
 import {traceIntent,interpolation,groupFindings,visible,type Finding,type Anchor} from './analysis'
 import {explore} from './local-explore'
 import {createWorkspaceTools} from './workspace-tools'
+import {WorkspaceCache} from './workspace-cache'
 import {doc,key} from './vscode-api'
 
 const ns='codeAtlas.'
@@ -17,6 +18,7 @@ export function activate(ctx:v.ExtensionContext){
   const output=v.window.createOutputChannel('Code Atlas · 追踪日志')
   sub.push(output)
   let traceId=0
+  const cache=new WorkspaceCache()
   let current:Entry|undefined,result:Awaited<ReturnType<typeof explore>>,generation=0
   const past:Entry[]=[],future:Entry[]=[],history:Entry[]=[]
   let origin:Entry|undefined
@@ -193,8 +195,9 @@ export function activate(ctx:v.ExtensionContext){
     const maxTokens=config.get<number>('maxTokens',4096)
     if(!model)return v.commands.executeCommand('workbench.action.openSettings','@ext:code-atlas-local.code-atlas')
     const session=current,id=generation
-    const rows=visible(result.rows,current.scene)
-    const usage=result.rows[0]
+    const sourceRows=result.rows
+    const rows=visible(sourceRows,current.scene)
+    const usage=sourceRows[0]
     const intent=traceIntent(session.source,usage.offset)
     const bindings=intent==='执行流程'?[]:rows.filter(r=>r.binding)
     // 有多条父级传参时先选分支；其余直接从当前选中位置开始，由 AI 自行取证。
@@ -226,9 +229,8 @@ export function activate(ctx:v.ExtensionContext){
     log('开始 · '+url.host+' · '+model+' · '+intent+' · '+pick.row.text)
     return v.window.withProgress({location:v.ProgressLocation.Notification,title:'Code Atlas · 深度追踪',cancellable:true},async(progress,token)=>{
       const listener=token.onCancellationRequested(()=>controller.abort())
-      const timer=setTimeout(()=>controller.abort(new Error('模型追踪超时')),120000)
       try{
-        const workspace=createWorkspaceTools({root,signal,log,progress})
+        const workspace=createWorkspaceTools({root,signal,log,progress,cache})
         if(!await workspace.allowed(v.Uri.parse(pick.row.uri)))throw Error('起点不在可读源码范围内')
         const originDoc=await doc(pick.row.uri)
         const start=workspace.snippet(originDoc,pick.row.offset)
@@ -241,11 +243,30 @@ export function activate(ctx:v.ExtensionContext){
           if(!await workspace.allowed(session.d))throw Error('使用位置不在可读源码范围内')
           branch={prop:session.prop,field:pick.row.binding,usage:workspace.snippet(await doc(usage.uri),usage.offset)}
         }
+        const extras:Evidence[]=[]
+        const handlerRow=intent==='执行流程'?sourceRows.find(row=>row.text.startsWith('事件处理函数')):undefined
+        if(handlerRow){
+          const handlerDoc=await doc(handlerRow.uri)
+          const handlerLine=handlerDoc.positionAt(handlerRow.offset).line+1
+          const evidence=workspace.rangeSnippet(handlerDoc,Math.max(1,handlerLine-1),Math.min(handlerDoc.lineCount,handlerLine+55))
+          extras.push(evidence)
+          log('预取事件处理函数 '+(evidence.path??'')+':'+handlerLine)
+        }else if(focus&&start.path){
+          try{
+            const found=await workspace.tools.definition({path:start.path,line:start.line,symbol:focus.symbol})
+            extras.push(...found.slice(0,2))
+            if(found.length)log('预取定义 '+found.map(e=>(e.path??'')+':'+e.line).join('、'))
+          }catch(error){
+            log('预取定义失败 '+String(error))
+          }
+        }
         const docs=await workspace.discoverDocs(v.Uri.parse(pick.row.uri))
         if(docs.length)log('业务文档 '+docs.join('、'))
+        const docEvidence=await workspace.preloadDocs(docs,[start.path??'',focus?.symbol??'',intent])
+        if(docEvidence.length)log('预加载业务文档 '+docEvidence.map(e=>e.path).join('、'))
         const params=generationParams(effort,maxTokens)
         log('生成参数 '+JSON.stringify(params))
-        const answer=await trace(start,workspace.tools,chatModel(url,model,apiKey,log,params),signal,branch,focus,log,docs)
+        const answer=await trace(start,workspace.tools,chatModel(url,model,apiKey,log,params),signal,branch,focus,log,docs,[...extras,...docEvidence])
         log('完成 · '+answer.steps.length+' 步'+(answer.gap?' · 断点：'+answer.gap:''))
         if(job!==controller||id!==generation||signal.aborted)return
         const steps=await Promise.all(answer.steps.map(async ({uri,line,text,role})=>{
@@ -260,7 +281,7 @@ export function activate(ctx:v.ExtensionContext){
         const reason=String(signal.aborted?signal.reason:e)
         log('结束 · '+reason)
         if(job===controller&&!token.isCancellationRequested)void v.window.showWarningMessage('深度追踪未完成，本地结果已保留：'+reason,'查看追踪日志').then(action=>{if(action)output.show(true)})
-      }finally{clearTimeout(timer);listener.dispose();if(job===controller)job=undefined}
+      }finally{listener.dispose();if(job===controller)job=undefined}
     })
   })
   function resultSources(){
@@ -276,8 +297,24 @@ export function activate(ctx:v.ExtensionContext){
     if(uri&&!resultSources().has(key(uri)))return
     stopTrace();generation++;result=undefined;display(current.prop,'源码有变化，请重新分析。')
   }
-  const watcher=v.workspace.createFileSystemWatcher('**/*.{ts,tsx,vue,json}')
-  sub.push(watcher,watcher.onDidCreate(invalidate),watcher.onDidChange(invalidate),watcher.onDidDelete(invalidate),v.workspace.onDidChangeTextDocument(e=>{
-    if(e.contentChanges.length&&v.workspace.getWorkspaceFolder(e.document.uri)&&['typescript','vue','json','jsonc'].includes(e.document.languageId))invalidate(e.document.uri)
+  const changed=(isChange:boolean)=>(uri?:v.Uri)=>{
+    if(!isChange)cache.clear('files')
+    if(uri){
+      if(/\.md$/i.test(uri.path))cache.clear('docs')
+      else if(/\.(?:tsx?|jsx?|vue|json)$/i.test(uri.path))cache.clear('lookups')
+    }else{
+      cache.clear('docs');cache.clear('lookups')
+    }
+    invalidate(uri)
+  }
+  const watcher=v.workspace.createFileSystemWatcher('**/*.{ts,tsx,js,jsx,vue,json,md}')
+  sub.push(watcher,watcher.onDidCreate(changed(false)),watcher.onDidChange(changed(true)),watcher.onDidDelete(changed(false)),v.workspace.onDidChangeTextDocument(e=>{
+    if(!e.contentChanges.length||!v.workspace.getWorkspaceFolder(e.document.uri))return
+    const language=e.document.languageId
+    if(language==='markdown'){
+      cache.clear('docs');invalidate(e.document.uri)
+    }else if(['typescript','typescriptreact','javascript','javascriptreact','vue','json','jsonc'].includes(language)){
+      cache.clear('lookups');invalidate(e.document.uri)
+    }
   }))
 }

@@ -2,6 +2,7 @@ import * as v from 'vscode'
 import path from 'node:path'
 import {inScope,inDocScope,symbolColumn,type Evidence,type AgentTools} from './agent'
 import {searchWithRipgrep} from './file-search'
+import {WorkspaceCache} from './workspace-cache'
 import {key,locations} from './vscode-api'
 
 export type WorkspaceToolsHost = {
@@ -9,6 +10,7 @@ export type WorkspaceToolsHost = {
   signal:AbortSignal
   log:(message:string)=>void
   progress:{report(value:{message?:string}):void}
+  cache:WorkspaceCache
 }
 
 export type WorkspaceToolset = {
@@ -18,10 +20,11 @@ export type WorkspaceToolset = {
   snippet:(d:v.TextDocument,offset:number,range?:{start:number;end:number})=>Evidence
   rangeSnippet:(d:v.TextDocument,startLine:number,endLine:number)=>Evidence
   discoverDocs:(sourceUri:v.Uri)=>Promise<string[]>
+  preloadDocs:(docs:string[],hints?:string[])=>Promise<Evidence[]>
   tools:AgentTools
 }
 
-export function createWorkspaceTools({root,signal,log,progress}:WorkspaceToolsHost):WorkspaceToolset{
+export function createWorkspaceTools({root,signal,log,progress,cache}:WorkspaceToolsHost):WorkspaceToolset{
   const rootUri=root.uri
   const rootPath=rootUri.fsPath
   const relPath=(uri:v.Uri)=>path.relative(rootPath,uri.fsPath).split(path.sep).join('/')
@@ -38,12 +41,18 @@ export function createWorkspaceTools({root,signal,log,progress}:WorkspaceToolsHo
     for(let i=startLine-1;i<endLine;i++)parts.push((i+1)+': '+d.lineAt(i).text.slice(0,300))
     return {uri:key(d.uri),path:relPath(d.uri),offset:d.offsetAt(new v.Position(startLine-1,0)),line:startLine,snippet:parts.join('\n')}
   }
+  function definitionSnippet(d:v.TextDocument,offset:number):Evidence{
+    const line=d.positionAt(offset).line
+    const first=Math.max(0,line-2),last=Math.min(d.lineCount-1,line+29)
+    return snippet(d,offset,{start:d.offsetAt(new v.Position(first,0)),end:d.offsetAt(new v.Position(last,0))})
+  }
   const cleanPath=(input:string)=>{
     const value=input.trim().replaceAll('\\','/').replace(/^\.\/+/, '').replace(/\/+$/,'')
     if(!value||path.isAbsolute(value)||/^[A-Za-z]:/.test(value)||value.split('/').some(s=>!s||s==='..'||s.startsWith('.')||s==='node_modules'))throw Error('请使用工作区内不含隐藏目录的相对源码路径')
     return value
   }
   async function discoverDocs(sourceUri:v.Uri){
+    return cache.get('docs',rootPath+'|'+relPath(sourceUri),async()=>{
     const docs:string[]=[]
     const fileUri=(rel:string)=>v.Uri.file(path.resolve(rootPath,rel))
     const isFile=async(uri:v.Uri)=>{
@@ -81,6 +90,92 @@ export function createWorkspaceTools({root,signal,log,progress}:WorkspaceToolsHo
       }
     }catch{}
     return docs
+    })
+  }
+  function docKeywords(hints:string[]){
+    const stop=new Set(['src','views','components','composables','index','vue','ts','tsx','js','jsx','the','and','for','from','import','export','return'])
+    const words=new Set<string>()
+    for(const hint of hints){
+      const spaced=hint.replace(/([a-z0-9])([A-Z])/g,'$1 $2')
+      for(const match of spaced.toLowerCase().matchAll(/[a-z0-9][a-z0-9_-]{1,}|[\u4e00-\u9fff]{2,}/g)){
+        const word=match[0]
+        if(word.length>=2&&!stop.has(word))words.add(word)
+      }
+    }
+    return [...words]
+  }
+  function fullDoc(lines:string[],limit:number){
+    const parts:string[]=[]
+    let used=0
+    for(let i=0;i<lines.length;i++){
+      const line=(i+1)+': '+lines[i]
+      parts.push(line)
+      used+=line.length+1
+      if(used>=limit){
+        if(i<lines.length-1)parts.push('…（文档较长已截断，可用 read 查看剩余内容）')
+        break
+      }
+    }
+    return {text:parts.join('\n'),used}
+  }
+  function selectedDoc(lines:string[],keywords:string[],limit:number){
+    const headings:{line:number;text:string}[]=[]
+    const sections:{index:number;line:number;end:number;heading:string}[]=[]
+    let current:{line:number;heading:string}|undefined
+    for(let i=0;i<lines.length;i++){
+      if(/^#{1,6}\s+/.test(lines[i])){
+        if(current)sections.push({...current,index:sections.length,end:i})
+        headings.push({line:i+1,text:lines[i]})
+        current={line:i+1,heading:lines[i]}
+      }
+    }
+    if(current)sections.push({...current,index:sections.length,end:lines.length})
+    const outline=['文档目录（完整内容可用 read 查看）：',...headings.map(h=>h.line+': '+h.text)].join('\n')
+    if(!keywords.length)return {text:outline,used:outline.length}
+    const ranked=sections.map(section=>{
+      const content=(section.heading+'\n'+lines.slice(section.line-1,section.end).join('\n')).toLowerCase()
+      const score=keywords.reduce((total,word)=>total+(content.includes(word)?1:0),0)
+      return {section,score}
+    }).filter(item=>item.score>0).sort((a,b)=>b.score-a.score)
+    const picked=new Set<number>()
+    let used=outline.length
+    const chunks=new Map<number,{text:string;size:number}>()
+    for(const {section} of ranked){
+      const chunk=fullDoc(lines.slice(section.line-1,section.end),limit)
+      const prefixed=chunk.text.split('\n').map((line,index)=>(section.line+index)+': '+line.replace(/^\d+: /,'')).join('\n')
+      if(used+prefixed.length>limit)continue
+      picked.add(section.index)
+      chunks.set(section.index,{text:prefixed,size:prefixed.length})
+      used+=prefixed.length
+    }
+    if(!picked.size)return {text:outline,used:outline.length}
+    const ordered=[...picked].sort((a,b)=>a-b)
+    const body=ordered.map(index=>chunks.get(index)!.text).join('\n\n')
+    const text=outline+'\n\n相关章节：\n'+body
+    return {text,used:text.length}
+  }
+  async function preloadDocs(paths:string[],hints:string[]=[]):Promise<Evidence[]>{
+    const result:Evidence[]=[]
+    const keywords=docKeywords(hints)
+    let remaining=12000
+    for(const rel of paths){
+      if(remaining<=0)break
+      try{
+        const text=await cache.get('docs',rootPath+'|content|'+rel,async()=>{
+          const {d}=await openTool(rel)
+          return d.getText()
+        })
+        const lines=text.split(/\r?\n/)
+        const limit=Math.min(rel.includes('/requirements/contexts/')?8000:6000,remaining)
+        const excerpt=rel.includes('/requirements/contexts/')&&text.length<=limit?fullDoc(lines,limit):selectedDoc(lines,keywords,limit)
+        if(excerpt.text){
+          const uri=v.Uri.file(path.resolve(rootPath,rel))
+          result.push({uri:key(uri),path:rel,offset:0,line:1,snippet:excerpt.text})
+          remaining-=Math.min(excerpt.used,remaining)
+        }
+      }catch{}
+    }
+    return result
   }
   async function openTool(relInput:string){
     const normalized=relInput.trim().replaceAll('\\','/').replace(/^\.\/+/,'').replace(/\/+$/,'')
@@ -101,21 +196,36 @@ export function createWorkspaceTools({root,signal,log,progress}:WorkspaceToolsHo
     if(!readable)throw Error('无法读取该源码文件：'+rel)
     return {rel,uri,d:await v.workspace.openTextDocument(uri)}
   }
-  let fileList:{uri:v.Uri;path:string}[]|undefined
   async function sourceFiles(){
-    if(fileList)return fileList
-    const found=await v.workspace.findFiles(new v.RelativePattern(rootUri,'**/*.{vue,ts,tsx,js,jsx}'),'**/{node_modules,dist,build,.git,.tmp,coverage}/**')
-    const list:{uri:v.Uri;path:string}[]=[]
-    for(const uri of found){
-      const rel=relPath(uri)
-      if(!rel||rel.startsWith('..')||path.isAbsolute(rel)||rel.split('/').some(s=>s.startsWith('.')||s==='node_modules'))continue
-      let readable=false
-      try{readable=await allowed(uri)}catch{}
-      if(readable)list.push({uri,path:rel})
+    return cache.get('files',rootPath,async()=>{
+      const found=await v.workspace.findFiles(new v.RelativePattern(rootUri,'**/*.{vue,ts,tsx,js,jsx}'),'**/{node_modules,dist,build,.git,.tmp,coverage}/**')
+      const list:{uri:v.Uri;path:string}[]=[]
+      for(const uri of found){
+        const rel=relPath(uri)
+        if(!rel||rel.startsWith('..')||path.isAbsolute(rel)||rel.split('/').some(s=>s.startsWith('.')||s==='node_modules'))continue
+        let readable=false
+        try{readable=await allowed(uri)}catch{}
+        if(readable)list.push({uri,path:rel})
+      }
+      list.sort((a,b)=>a.path.localeCompare(b.path))
+      return list
+    })
+  }
+  async function addHitContext(hits:{path:string;line:number;text:string}[]){
+    const result=hits.map(hit=>({...hit} as {path:string;line:number;text:string;context?:string}))
+    const docs=new Map<string,v.TextDocument>()
+    for(let i=0;i<Math.min(8,result.length);i++){
+      const hit=result[i]
+      let d=docs.get(hit.path)
+      if(!d){
+        try{d=(await openTool(hit.path)).d}catch{continue}
+        docs.set(hit.path,d)
+      }
+      const parts=[]
+      for(let line=Math.max(1,hit.line-1);line<=Math.min(d.lineCount,hit.line+1);line++)parts.push(line+': '+d.lineAt(line-1).text.slice(0,200))
+      hit.context=parts.join('\n')
     }
-    list.sort((a,b)=>a.path.localeCompare(b.path))
-    fileList=list
-    return list
+    return result
   }
   const lookupTool=async(op:'definition'|'references',input:{path:string;line:number;symbol:string})=>{
     const {d,rel}=await openTool(input.path)
@@ -125,17 +235,22 @@ export function createWorkspaceTools({root,signal,log,progress}:WorkspaceToolsHo
     const offset=d.offsetAt(new v.Position(input.line-1,column))
     progress.report({message:(op==='definition'?'定义：':'引用：')+input.symbol})
     log('查询 '+op+' '+input.symbol+' · '+rel+':'+input.line+':'+(column+1))
-    const found=await locations(op==='definition'?'vscode.executeDefinitionProvider':'vscode.executeReferenceProvider',d,offset)
-    const rows:Evidence[]=[]
-    for(const hit of found){
-      signal.throwIfAborted()
-      if(rows.length===6)break
-      if(!await allowed(hit.uri))continue
-      const target=await v.workspace.openTextDocument(hit.uri)
-      const evidence=snippet(target,target.offsetAt(hit.range.start))
-      if(rows.some(r=>r.uri===evidence.uri&&r.offset===evidence.offset&&r.line===evidence.line))continue
-      rows.push(evidence)
-    }
+    const cacheKey=rootPath+'|'+op+'|'+rel+'|'+input.line+'|'+input.symbol
+    const rows=await cache.get('lookups',cacheKey,async()=>{
+      const found=await locations(op==='definition'?'vscode.executeDefinitionProvider':'vscode.executeReferenceProvider',d,offset)
+      const evidenceRows:Evidence[]=[]
+      for(const hit of found){
+        signal.throwIfAborted()
+        if(evidenceRows.length>=(op==='definition'?4:6))break
+        if(!await allowed(hit.uri))continue
+        const target=await v.workspace.openTextDocument(hit.uri)
+        const at=target.offsetAt(hit.range.start)
+        const evidence=op==='definition'?definitionSnippet(target,at):snippet(target,at)
+        if(evidenceRows.some(r=>r.uri===evidence.uri&&r.offset===evidence.offset&&r.line===evidence.line))continue
+        evidenceRows.push(evidence)
+      }
+      return evidenceRows
+    })
     log('返回 '+rows.length+' 个位置：'+rows.map(r=>(r.path??r.uri)+':'+r.line).join('、'))
     return rows
   }
@@ -168,6 +283,7 @@ export function createWorkspaceTools({root,signal,log,progress}:WorkspaceToolsHo
         hits.sort((a,b)=>a.path===b.path?a.line-b.line:a.path.localeCompare(b.path))
         let truncated=rg.truncated
         if(hits.length>40){hits=hits.slice(0,40);truncated=true}
+        hits=await addHitContext(hits)
         log('搜索 '+query+(prefix?' · '+prefix:'')+'（rg）→ '+hits.length+' 处'+(truncated?'（已截断）':''))
         return {hits,truncated}
       }
@@ -186,8 +302,9 @@ export function createWorkspaceTools({root,signal,log,progress}:WorkspaceToolsHo
         }
         if(truncated)break
       }
-      log('搜索 '+query+(prefix?' · '+prefix:'')+'（内置）→ '+hits.length+' 处'+(truncated?'（已截断）':''))
-      return {hits,truncated}
+      const detailed=await addHitContext(hits)
+      log('搜索 '+query+(prefix?' · '+prefix:'')+'（内置）→ '+detailed.length+' 处'+(truncated?'（已截断）':''))
+      return {hits:detailed,truncated}
     },
     async read(filePath,startLine,endLine){
       const {d}=await openTool(filePath)
@@ -204,11 +321,18 @@ export function createWorkspaceTools({root,signal,log,progress}:WorkspaceToolsHo
     },
     async definition(input){return lookupTool('definition',input)},
     async references(input){return lookupTool('references',input)},
+    async inspect(input){
+      const definition=await lookupTool('definition',input)
+      const references=await lookupTool('references',input)
+      const rows=[...definition,...references]
+      const unique=rows.filter((row,index)=>rows.findIndex(other=>other.uri===row.uri&&other.offset===row.offset&&other.line===row.line)===index)
+      return unique.slice(0,8)
+    },
     async resolve(filePath,line){
       const {d}=await openTool(filePath)
       if(!Number.isInteger(line)||line<1||line>d.lineCount)throw Error('行号超出文件范围（1-'+d.lineCount+'）')
       return rangeSnippet(d,line,line)
     }
   }
-  return {rootPath,relPath,allowed,snippet,rangeSnippet,discoverDocs,tools}
+  return {rootPath,relPath,allowed,snippet,rangeSnippet,discoverDocs,preloadDocs,tools}
 }

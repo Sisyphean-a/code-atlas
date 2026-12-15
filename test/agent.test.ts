@@ -16,6 +16,7 @@ function workspace(overrides:Partial<AgentTools>={}):AgentTools{
     read:async(filePath,startLine=1)=>evidence(filePath,startLine),
     definition:async()=>[],
     references:async()=>[],
+    inspect:async()=>[],
     resolve:async(filePath,line)=>evidence(filePath,line),
     ...overrides
   }
@@ -138,6 +139,59 @@ test('AI 可按需搜索、读取并查询定义，最终步骤核对真实源�
   assert.ok(!payloads.join('').includes('file://'))
 })
 
+test('首轮带入本地预取内容，批量查询在同一轮返回',async()=>{
+  const calls:string[]=[]
+  const extra:Evidence={uri:'file:///demo/src/Card.vue',path:'src/Card.vue',offset:0,line:22,snippet:'22: const displayAmountText = computed(() => props.product.amountText?.trim() || "--")'}
+  const tools=workspace({
+    read:async(filePath,startLine=1)=>{calls.push('read');return {uri:'file:///demo/'+filePath,path:filePath,offset:0,line:startLine,snippet:startLine+': read'}},
+    definition:async()=>{calls.push('definition');return [{uri:'file:///demo/src/a.ts',path:'src/a.ts',offset:0,line:9,snippet:'9: definition'}]},
+    references:async()=>{calls.push('references');return [{uri:'file:///demo/src/b.ts',path:'src/b.ts',offset:0,line:3,snippet:'3: reference'}]},
+    inspect:async()=>{calls.push('inspect');return [{uri:'file:///demo/src/c.ts',path:'src/c.ts',offset:0,line:4,snippet:'4: inspect'}]}
+  })
+  let round=0
+  const answer=await trace(start,tools,async messages=>{
+    const request=JSON.parse(messages.at(-1)!.content)
+    round++
+    if(round===1){
+      assert.deepEqual(request.context.map((e:{path:string;line:number})=>[e.path,e.line]),[['src/Page.vue',5],['src/Card.vue',22]])
+      return JSON.stringify({actions:[
+        {action:'definition',path:'src/Page.vue',line:5,symbol:'label'},
+        {action:'references',path:'src/Page.vue',line:5,symbol:'label'},
+        {action:'inspect',path:'src/Page.vue',line:5,symbol:'label'},
+        {action:'read',path:'src/a.ts',startLine:2,endLine:4}
+      ]})
+    }
+    if(round===2){
+      assert.deepEqual(request.context.map((e:{path:string})=>e.path),['src/a.ts','src/b.ts','src/c.ts','src/a.ts'])
+      return JSON.stringify({action:'finish',summary:'来源已核实',steps:[{path:'src/a.ts',line:9,kind:'source',text:'读取来源'}],gap:''})
+    }
+    throw Error('多余轮次')
+  },new AbortController().signal,undefined,undefined,undefined,undefined,[extra])
+  assert.deepEqual(calls,['definition','references','inspect','read'])
+  assert.equal(answer.summary,'来源已核实')
+})
+
+test('批量查询并行执行，合并结果保持动作顺序',async()=>{
+  let active=0,max=0,round=0
+  const wait=async()=>{active++;max=Math.max(max,active);await new Promise(resolve=>setTimeout(resolve,20));active--}
+  const tools=workspace({
+    definition:async()=>{await wait();return [{uri:'file:///demo/src/a.ts',path:'src/a.ts',offset:0,line:9,snippet:'9: definition'}]},
+    references:async()=>{await wait();return [{uri:'file:///demo/src/b.ts',path:'src/b.ts',offset:0,line:3,snippet:'3: reference'}]}
+  })
+  const answer=await trace(start,tools,async messages=>{
+    const request=JSON.parse(messages.at(-1)!.content)
+    round++
+    if(round===1)return JSON.stringify({actions:[
+      {action:'definition',path:'src/Page.vue',line:5,symbol:'label'},
+      {action:'references',path:'src/Page.vue',line:5,symbol:'label'}
+    ]})
+    assert.deepEqual(request.context.map((e:{path:string})=>e.path),['src/a.ts','src/b.ts'])
+    return JSON.stringify({action:'finish',summary:'已核实',steps:[{path:'src/a.ts',line:9,kind:'source',text:'来源'}],gap:''})
+  },new AbortController().signal)
+  assert.ok(max>=2)
+  assert.equal(answer.summary,'已核实')
+})
+
 test('工具查询失败会反馈给模型，模型可在原有轮次内收束',async()=>{
   let round=0
   const answer=await trace(start,workspace({read:async()=>{throw Error('路径不在当前工作区内')}}),async messages=>{
@@ -193,14 +247,23 @@ test('单个 JSON 代码块可解析，截断或多条指令不执行查询',asy
   await assert.rejects(trace(start,workspace(),async()=>fenced+'\n'+fenced,new AbortController().signal),/完整的 JSON/)
 })
 
-test('模型连续请求时达到上限后收束',async()=>{
-  let rounds=0
-  const result=await trace(start,workspace({search:async()=>({hits:[{path:'src/a.ts',line:1,text:'x'}],truncated:false})}),async()=>{
+test('达到软上限后持续提醒但不强行中止',async()=>{
+  let rounds=0,searches=0
+  const result=await trace(start,workspace({search:async()=>{searches++;return {hits:[{path:'src/a.ts',line:1,text:'x'}],truncated:false}}}),async messages=>{
     rounds++
-    return JSON.stringify({action:'search',query:'x'})
+    const request=JSON.parse(messages.at(-1)!.content)
+    if(rounds<10){
+      assert.equal(request.budget.reached,undefined)
+      return JSON.stringify({action:'search',query:'x'})
+    }
+    assert.equal(request.budget.reached,true)
+    assert.match(request.budget.notice,/软上限/)
+    if(rounds<12)return JSON.stringify({action:'search',query:'x'})
+    return JSON.stringify({action:'finish',summary:'已核实',steps:[{path:'src/a.ts',line:1,kind:'source',text:'来源'}],gap:''})
   },new AbortController().signal)
-  assert.equal(rounds,10)
-  assert.match(result.gap,/上限/)
+  assert.equal(rounds,12)
+  assert.equal(searches,11)
+  assert.equal(result.summary,'已核实')
 })
 
 test('取消后丢弃迟到的回复',async()=>{
