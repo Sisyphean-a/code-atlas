@@ -3,33 +3,42 @@ import assert from 'node:assert/strict'
 import {createServer} from 'node:http'
 import {once} from 'node:events'
 import path from 'node:path'
-import {inScope,chatEndpoint,chatModel,trace,type Evidence} from '../src/agent'
-
-const start:Evidence={uri:'file:///demo/Panel.vue',offset:21,line:5,snippet:'5: const rows = items.value'}
-const found:Evidence={uri:'file:///demo/items.ts',offset:40,line:8,snippet:'8: export const items = useCatalog()'}
-const next={action:'definition',id:0,line:5,symbol:'items'}
-const finish={action:'finish',steps:[{id:1,text:'列表来自目录'}],gap:'未看到请求'}
-
+import {inScope,chatEndpoint,chatModel,generationParams,trace,symbolColumn,type Evidence,type AgentTools} from '../src/agent'
 import {traceIntent,handlerInfo,returnedHandler} from '../src/analysis'
 
-import {generationParams} from '../src/agent'
-import {functionCalls} from '../src/analysis'
+const start:Evidence={uri:'file:///demo/src/Page.vue',path:'src/Page.vue',offset:12,line:5,snippet:'5: {{ label }}'}
 
-test('生成参数区分原生关闭和兼容接口等级，不混发',()=>{
-  assert.deepEqual(generationParams(),{max_tokens:4096})
-  assert.deepEqual(generationParams('disabled'),{max_tokens:4096,thinking:{type:'disabled'}})
-  assert.deepEqual(generationParams('low',2048),{max_tokens:2048,reasoning_effort:'low'})
+function workspace(overrides:Partial<AgentTools>={}):AgentTools{
+  const evidence=(filePath:string,line:number):Evidence=>({uri:'file:///demo/'+filePath,path:filePath,offset:0,line,snippet:line+': source'})
+  return {
+    search:async()=>({hits:[],truncated:false}),
+    read:async(filePath,startLine=1)=>evidence(filePath,startLine),
+    definition:async()=>[],
+    references:async()=>[],
+    resolve:async(filePath,line)=>evidence(filePath,line),
+    ...overrides
+  }
+}
+
+test('生成参数启用 JSON 输出并区分原生关闭和兼容接口等级',()=>{
+  const format={response_format:{type:'json_object'}}
+  assert.deepEqual(generationParams(),{max_tokens:4096,...format})
+  assert.deepEqual(generationParams('disabled'),{max_tokens:4096,thinking:{type:'disabled'},...format})
+  assert.deepEqual(generationParams('low',2048),{max_tokens:2048,reasoning_effort:'low',...format})
 })
 
-test('只定位当前处理函数直接调用的成员',()=>{
-  const code='function press(){nav.avatar();function other(){nav.skip()}}'
-  assert.deepEqual(functionCalls(code,code.indexOf('press')).members,[code.indexOf('avatar')])
+test('成员表达式按完整路径定位，行内歧义不猜测',()=>{
+  const line='a.open(); form.open()'
+  assert.equal(symbolColumn(line,'form.open'),line.indexOf('form.open')+'form.'.length)
+  assert.equal(symbolColumn(line,'open'),undefined)
+  const optional='const text = props?.product?.amountText?.trim()'
+  assert.equal(symbolColumn(optional,'props.product.amountText'),optional.indexOf('amountText'))
 })
 
 test('格式错误时仍记录发送上下文、模型原文和解析异常',async()=>{
   const logs:string[]=[]
   const raw='说明文字：{"action":"finish"'
-  await assert.rejects(trace(start,async()=>[],async()=>raw,new AbortController().signal,undefined,undefined,undefined,msg=>logs.push(msg)),/完整的 JSON/)
+  await assert.rejects(trace(start,workspace(),async()=>raw,new AbortController().signal,undefined,undefined,msg=>logs.push(msg)),/完整的 JSON/)
   assert.ok(logs.some(l=>l.includes('新增上下文')&&l.includes('context')))
   assert.ok(logs.some(l=>l.includes('模型原文')&&l.includes(raw)))
   assert.match(logs.at(-1)!,/JSON 解析失败/)
@@ -49,117 +58,206 @@ test('沿页面解构和返回别名定位处理函数，只展示该函数内�
   assert.equal(returnedHandler(form,form.indexOf('useForm'),'other'),undefined)
 })
 
-test('同一行的预览值和采集事件分别追踪，只有解构不算执行结果',async()=>{
+test('返回对象的成员别名沿组合函数继续定位处理函数',()=>{
+  const vue='<script setup lang="ts">const { onAvatarPress } = useHomePage()</script><template><button @click="onAvatarPress"/></template>'
+  const page='export function useHomePage(){const navigation=useHomePageNavigation();return {onAvatarPress:navigation.onAvatarPress}}'
+  const nav='export function useHomePageNavigation(){function onAvatarPress(){sync();requestAndroidLogin()} function other(){skip()} return {onAvatarPress}}'
+  const target=handlerInfo(vue,'onAvatarPress')?.next
+  assert.equal(target?.offset,vue.indexOf('useHomePage'))
+  const next=returnedHandler(page,page.indexOf('useHomePage'),target!.field)?.next
+  assert.equal(next?.field,'onAvatarPress')
+  assert.equal(next?.offset,page.indexOf('useHomePageNavigation'))
+  const fn=returnedHandler(nav,nav.indexOf('useHomePageNavigation'),next!.field)?.handler
+  assert.equal(fn?.offset,nav.indexOf('function onAvatarPress')+9)
+  assert.deepEqual(fn?.calls.map(c=>c.name),['sync','requestAndroidLogin'])
+})
+
+test('同一行的预览值和采集事件分别追踪，只有转交不算执行结果',async()=>{
   const code='<template><Step :preview="preview" @capture="takePhoto" /></template>'
   const offset=code.indexOf('takePhoto')
+  const origin={...start,uri:'file:///demo/index.vue',path:'index.vue',line:1,offset,snippet:'1: '+code}
   assert.equal(traceIntent(code,code.lastIndexOf('preview')),'数据来源')
   const intent=traceIntent(code,offset)
   assert.equal(intent,'执行流程')
-  const origin={uri:'file:///demo.vue',line:1,offset,snippet:'1: '+code}
-  const run=(kind:string)=>trace(origin,async(_,op,name)=>{
-    assert.deepEqual([op,name],['definition','takePhoto'])
-    return [{uri:'file:///page.ts',line:2,offset:16,snippet:'2: const {takePhoto}=useForm()\n3: function open(){camera.start()}'}]
-  },async messages=>{
-    const request=JSON.parse(messages[1].content)
+  const run=(kind:string)=>trace(origin,workspace(),async messages=>{
+    const request=JSON.parse(messages.at(-1)!.content)
     assert.equal(request.focus.symbol,'takePhoto')
-    return JSON.stringify({action:'finish',summary:'采集',steps:[{id:1,kind,line:kind==='effect'?3:2,text:'采集'}],gap:''})
+    return JSON.stringify({action:'finish',summary:'采集',steps:[{path:'src/page.ts',line:kind==='effect'?3:2,kind,text:'采集'}],gap:''})
   },new AbortController().signal,undefined,{symbol:'takePhoto',intent,column:offset+1})
-  assert.equal((await run('pass')).steps.length,0)
-  assert.equal((await run('effect')).steps[0].line,3)
+  const passing=await run('pass')
+  assert.equal(passing.steps.length,0)
+  assert.match(passing.gap,/尚未追到/)
+  const effect=await run('effect')
+  assert.equal(effect.steps[0].line,3)
+  assert.equal(effect.steps[0].role,'effect')
 })
 
-test('追踪步骤可以定位到片段内的写入行，不能跳出片段',async()=>{
-  const source={uri:'file:///demo.ts',offset:0,line:1,snippet:'1: let items\n2: items = load()'}
-  const run=(line:number)=>trace(source,async()=>[],async()=>JSON.stringify({action:'finish',summary:'来自请求',steps:[{id:0,line,kind:'request',text:'获取选项'}],gap:''}),new AbortController().signal)
-  const answer=await run(2)
-  assert.deepEqual([answer.summary,answer.steps[0].line,answer.steps[0].role],['来自请求',2,'request'])
-  await assert.rejects(run(3),/片段之外/)
+test('AI 可按需搜索、读取并查询定义，最终步骤核对真实源码位置',async()=>{
+  const calls:string[]=[]
+  const payloads:string[]=[]
+  const tools=workspace({
+    search:async(query,filter)=>{calls.push('search:'+query+':'+(filter??''));return {hits:[{path:'src/Card.vue',line:22,text:'props.product.amountText'}],truncated:false}},
+    read:async(filePath,start,end)=>{calls.push('read:'+filePath+':'+start+':'+end);return {uri:'file:///demo/'+filePath,path:filePath,offset:0,line:start!,snippet:'22: const displayAmountText = computed(() => props.product.amountText?.trim() || "--")'}},
+    definition:async(input)=>{calls.push('definition:'+input.path+':'+input.line+':'+input.symbol);return [{uri:'file:///demo/src/Api.ts',path:'src/Api.ts',offset:0,line:9,snippet:'9: amountText: formatHomeAmountText(resolveProductAmount(item, status))'}]}
+  })
+  let round=0
+  const answer=await trace(start,tools,async messages=>{
+    payloads.push(JSON.stringify(messages))
+    const request=JSON.parse(messages.at(-1)!.content)
+    round++
+    if(round===1){
+      assert.deepEqual(request.context.map((e:{path:string;line:number})=>[e.path,e.line]),[['src/Page.vue',5]])
+      return JSON.stringify({action:'search',query:'displayAmountText',path:'src'})
+    }
+    if(round===2){
+      assert.deepEqual(request.hits,[{path:'src/Card.vue',line:22,text:'props.product.amountText'}])
+      return JSON.stringify({action:'read',path:'src/Card.vue',startLine:18,endLine:30})
+    }
+    if(round===3){
+      assert.deepEqual(request.context.map((e:{path:string})=>e.path),['src/Card.vue'])
+      return JSON.stringify({action:'definition',path:'src/Card.vue',line:22,symbol:'props.product.amountText'})
+    }
+    if(round===4){
+      assert.deepEqual(request.context.map((e:{path:string})=>e.path),['src/Api.ts'])
+      return JSON.stringify({action:'finish',summary:'金额来自接口数据转换',steps:[{path:'src/Api.ts',line:9,kind:'request',text:'读取接口金额字段'}],gap:''})
+    }
+    throw Error('多余轮次')
+  },new AbortController().signal,undefined,{symbol:'displayAmountText',intent:'数据来源',column:1})
+  assert.deepEqual(calls,['search:displayAmountText:src','read:src/Card.vue:18:30','definition:src/Card.vue:22:props.product.amountText'])
+  assert.equal(answer.summary,'金额来自接口数据转换')
+  assert.equal(answer.steps[0].path,'src/Api.ts')
+  assert.ok(!payloads.join('').includes('file://'))
+})
+
+test('工具查询失败会反馈给模型，模型可在原有轮次内收束',async()=>{
+  let round=0
+  const answer=await trace(start,workspace({read:async()=>{throw Error('路径不在当前工作区内')}}),async messages=>{
+    const request=JSON.parse(messages.at(-1)!.content)
+    round++
+    if(round===1)return JSON.stringify({action:'read',path:'../secret.ts'})
+    assert.match(request.feedback,/路径不在当前工作区内/)
+    return JSON.stringify({action:'finish',summary:'',steps:[],gap:'无法读取目标文件'})
+  },new AbortController().signal)
+  assert.equal(round,2)
+  assert.match(answer.gap,/无法读取目标文件/)
+})
+
+test('完成时无法核实的源码位置会要求模型修正',async()=>{
+  let resolveCalls=0,round=0
+  const tools=workspace({
+    resolve:async(filePath,line)=>{
+      resolveCalls++
+      if(line===99)throw Error('行号超出文件范围')
+      return {uri:'file:///demo/'+filePath,path:filePath,offset:0,line,snippet:'x'}
+    }
+  })
+  const answer=await trace(start,tools,async messages=>{
+    const request=JSON.parse(messages.at(-1)!.content)
+    round++
+    if(round===1)return JSON.stringify({action:'finish',summary:'x',steps:[{path:'src/Api.ts',line:99,kind:'request',text:'接口'}],gap:''})
+    assert.match(request.feedback,/无法核实/)
+    return JSON.stringify({action:'finish',summary:'x',steps:[{path:'src/Api.ts',line:9,kind:'request',text:'接口'}],gap:''})
+  },new AbortController().signal)
+  assert.equal(resolveCalls,2)
+  assert.equal(answer.steps[0].line,9)
+})
+
+test('动作 JSON 后附带说明文字时只执行该动作',async()=>{
+  let searched=false,round=0
+  const result=await trace(start,workspace({
+    search:async(query,filter)=>{searched=true;assert.deepEqual([query,filter],['guideItems','src']);return {hits:[{path:'src/a.ts',line:1,text:'x'}],truncated:false}}
+  }),async messages=>{
+    round++
+    if(round===1)return '{"action":"search","query":"guideItems","path":"src"}\n\nWait output JSON only. Just JSON.'
+    assert.equal(JSON.parse(messages.at(-1)!.content).feedback,undefined)
+    return JSON.stringify({action:'finish',summary:'完成',steps:[{path:'src/a.ts',line:1,kind:'source',text:'来源'}],gap:''})
+  },new AbortController().signal)
+  assert.equal(searched,true)
+  assert.equal(result.summary,'完成')
 })
 
 test('单个 JSON 代码块可解析，截断或多条指令不执行查询',async()=>{
-  const start={uri:'file:///Demo.vue',offset:0,line:1,snippet:'1: items'}
-  const run=(reply:string)=>trace(start,async()=>{throw Error('不应查询')},async()=>reply,new AbortController().signal)
-  const json=JSON.stringify({action:'finish',steps:[{id:0,text:'来源'}],gap:''})
+  const json=JSON.stringify({action:'finish',summary:'来自请求',steps:[{path:'src/demo.ts',line:1,text:'来源'}],gap:''})
   const fenced='```json\r\n'+json+'\r\n```'
-  assert.equal((await run(fenced)).steps[0].text,'来源')
-  await assert.rejects(run(json.slice(0,-1)),/完整的 JSON/)
-  await assert.rejects(run(fenced+'\n'+fenced),/完整的 JSON/)
+  assert.equal((await trace(start,workspace(),async()=>fenced,new AbortController().signal)).steps[0].text,'来源')
+  await assert.rejects(trace(start,workspace(),async()=>json.slice(0,-1),new AbortController().signal),/完整的 JSON/)
+  await assert.rejects(trace(start,workspace(),async()=>fenced+'\n'+fenced,new AbortController().signal),/完整的 JSON/)
 })
 
-test('已知父绑定与子组件使用处一同进入首轮，新增证据仍能准确跳转',async()=>{
-  const parent={uri:'file:///sample/Form.vue',line:18,offset:88,snippet:'18: <Picker :options="areas" />'}
-  const usage={uri:'file:///sample/Picker.vue',line:7,offset:42,snippet:'7: <li v-for="item in options">'}
-  const store={uri:'file:///sample/store.ts',line:25,offset:202,snippet:'25: const areas = loadCatalog()'}
-  let count=0
-  const answer=await trace(parent,async (source,op,symbol,line)=>{
-    assert.deepEqual([source,op,symbol,line],[parent,'definition','areas',18]);return [store]
-  },async messages=>{
-    const request=JSON.parse(messages.at(-1)!.content)
-    assert.ok(!JSON.stringify(messages).includes('file:///'))
-    if(!count++){
-      assert.deepEqual(request.binding,{parentId:0,expression:'areas',childId:1,prop:'options'})
-      assert.deepEqual(request.context.map((e:{code:string})=>e.code),[parent.snippet,usage.snippet])
-      return JSON.stringify({action:'definition',id:0,symbol:'areas',line:18})
-    }
-    assert.deepEqual(request.context.map((e:{id:number})=>e.id),[2])
-    return JSON.stringify({action:'finish',gap:'',steps:[{id:1,text:'使用处'},{id:0,text:'父组件'},{id:2,text:'上游'}]})
-  },new AbortController().signal,{prop:'options',field:'areas',usage})
-  assert.deepEqual(answer.steps.map(s=>s.offset),[42,88,202])
+test('模型连续请求时达到上限后收束',async()=>{
+  let rounds=0
+  const result=await trace(start,workspace({search:async()=>({hits:[{path:'src/a.ts',line:1,text:'x'}],truncated:false})}),async()=>{
+    rounds++
+    return JSON.stringify({action:'search',query:'x'})
+  },new AbortController().signal)
+  assert.equal(rounds,10)
+  assert.match(result.gap,/上限/)
 })
 
-test('模拟本地模型查询定义并引用真实位置，源码路径不发给模型',async t=>{
+test('取消后丢弃迟到的回复',async()=>{
+  const stop=new AbortController()
+  let searches=0
+  await assert.rejects(trace(start,workspace({search:async()=>{searches++;return {hits:[],truncated:false}}}),async()=>{
+    stop.abort()
+    return JSON.stringify({action:'search',query:'x'})
+  },stop.signal),{name:'AbortError'})
+  assert.equal(searches,0)
+})
+
+test('模拟本地模型搜索并核实位置，源码路径不发给模型',async t=>{
   let calls=0
   const payloads:string[]=[]
   const server=createServer((req,res)=>{
-    let body='';req.on('data',s=>body+=s)
+    let body=''
+    req.on('data',chunk=>body+=chunk)
     req.on('end',()=>{
       payloads.push(body)
-      const content=JSON.stringify(calls++?finish:next)
+      const content=JSON.stringify(calls++?{
+        action:'finish',summary:'列表来自目录',steps:[{path:'src/items.ts',line:8,kind:'source',text:'列表来自目录'}],gap:''
+      }:{action:'search',query:'items'})
       res.end(JSON.stringify({choices:[{message:{content}}]}))
     })
   })
   server.listen(0,'127.0.0.1');await once(server,'listening')
   t.after(()=>{server.close()})
   const addr=server.address();assert.ok(addr&&typeof addr==='object')
-  const result=await trace(start,async (src,op,symbol,line)=>{
-    assert.equal(src,start);assert.deepEqual([op,symbol,line],['definition','items',5]);return [found]
-  },chatModel(chatEndpoint('',addr.port),'demo'),new AbortController().signal)
-  assert.equal(result.steps[0].uri,found.uri);assert.equal(result.steps[0].offset,40)
-  assert.equal(result.gap,finish.gap);assert.equal(calls,2)
-  assert.ok(payloads[1].includes('useCatalog'));assert.ok(!payloads.join('').includes('file:///'))
+  const tools=workspace({
+    search:async()=>({hits:[{path:'src/items.ts',line:8,text:'export const items = useCatalog()'}],truncated:false}),
+    resolve:async(filePath,line)=>({uri:'file:///demo/'+filePath,path:filePath,offset:40,line,snippet:'8: export const items = useCatalog()'})
+  })
+  const result=await trace(start,tools,chatModel(chatEndpoint('',addr.port),'demo'),new AbortController().signal)
+  assert.equal(result.steps[0].path,'src/items.ts')
+  assert.equal(result.steps[0].offset,40)
+  assert.equal(calls,2)
+  assert.deepEqual(JSON.parse(payloads[0]).response_format,{type:'json_object'})
+  assert.ok(payloads[1].includes('useCatalog'))
+  assert.ok(!payloads.join('').includes('file:///'))
 })
 
-test('成员表达式按完整路径消歧，唯一匹配时修正行号',async()=>{
-  const source={...start,snippet:'8: a.open(); form.open()'}
-  let calls=0
-  const result=await trace(source,async(_,op,name,line,column)=>{
-    assert.deepEqual([op,name,line,column],['definition','open',8,15]);return []
-  },async messages=>{
-    const request=JSON.parse(messages.at(-1)!.content)
-    if(calls++===0)return JSON.stringify({action:'definition',id:0,line:8,symbol:'open'})
-    if(calls===2){assert.match(request.feedback,/唯一/);return JSON.stringify({action:'definition',id:0,line:7,symbol:'form.open'})}
-    return JSON.stringify({action:'finish',steps:[],gap:'未找到实现'})
-  },new AbortController().signal)
-  assert.equal(calls,3);assert.equal(result.gap,'未找到实现')
-})
-
-test('无效查询不读取源码，预算耗尽保留已定位的定义',async()=>{
-  let reads=0,rounds=0
-  const hit={...start,uri:'file:///other.ts'}
-  const result=await trace(start,async()=>{reads++;return [hit]},async()=>JSON.stringify(rounds++?{...next,id:55}:next),new AbortController().signal)
-  assert.equal(reads,1);assert.equal(rounds,6);assert.equal(result.steps[0].uri,hit.uri)
-  assert.match(result.gap,/编号/)
-  await assert.rejects(trace(start,async()=>[],async()=>JSON.stringify(finish),new AbortController().signal),/无效/)
-})
-
-test('取消后丢弃迟到的回复，重复查询及时停止',async()=>{
-  const stop=new AbortController()
-  let reads=0
-  await assert.rejects(trace(start,async()=>{reads++;return []},async()=>{stop.abort();return JSON.stringify(next)},stop.signal),{name:'AbortError'})
-  assert.equal(reads,0)
-  const repeated=await trace(start,async()=>{reads++;return []},async()=>JSON.stringify(next),new AbortController().signal)
-  assert.match(repeated.gap,/已查询/)
-  assert.equal(reads,1)
+test('模型返回空内容时自动重试一次，持续为空则报错',async t=>{
+  let calls=0,alwaysEmpty=false
+  const bodies:Record<string,unknown>[]=[]
+  const logs:string[]=[]
+  const server=createServer((req,res)=>{
+    let body=''
+    req.on('data',chunk=>body+=chunk)
+    req.on('end',()=>{
+      calls++;bodies.push(JSON.parse(body))
+      const content=!alwaysEmpty&&calls===2?'{"ok":true}':''
+      res.end(JSON.stringify({choices:[{message:{content},finish_reason:'stop'}]}))
+    })
+  })
+  server.listen(0,'127.0.0.1');await once(server,'listening')
+  t.after(()=>{server.close()})
+  const addr=server.address();assert.ok(addr&&typeof addr==='object')
+  const ask=chatModel(chatEndpoint('',addr.port),'demo',undefined,msg=>logs.push(msg))
+  assert.equal(await ask([],new AbortController().signal),'{"ok":true}')
+  assert.equal(calls,2)
+  assert.deepEqual(bodies[0].response_format,{type:'json_object'})
+  assert.ok(logs.some(l=>l.includes('自动重试')))
+  alwaysEmpty=true
+  await assert.rejects(ask([],new AbortController().signal),/空内容/)
+  assert.equal(calls,4)
 })
 
 test('仅允许授权工程中的源码文件',async()=>{
@@ -172,7 +270,7 @@ test('仅允许授权工程中的源码文件',async()=>{
 test('模型端点重定向被拒绝，不向第二个地址请求',async t=>{
   let requests=0
   const srv=createServer((req,res)=>{requests++;res.writeHead(307,{Location:'/another'});res.end()})
-  srv.listen(0,'127.0.0.1');await once(srv,'listening');t.after(()=>{srv.close()})
+  srv.listen(0,'127.0.0.1');await once(srv,'listening');t.after(()=>srv.close())
   const addr=srv.address();assert.ok(addr&&typeof addr==='object')
   await assert.rejects(chatModel(chatEndpoint('',addr.port),'demo')([],new AbortController().signal),/307/)
   assert.equal(requests,1)

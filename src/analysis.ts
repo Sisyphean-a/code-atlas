@@ -59,29 +59,6 @@ export function handlerInfo(code:string,field:string,vue=true){
   }
 }
 
-// 仅在当前函数的直接调用里收集成员位置，交由语言服务解析具体声明。
-export function functionCalls(code:string,offset:number){
-  const file=ts.createSourceFile('source.ts',code,ts.ScriptTarget.Latest,true)
-  const members:number[]=[]
-  let range:{start:number;end:number}|undefined
-  function inside(n:ts.Node){
-    if(ts.isFunctionLike(n))return
-    if(ts.isCallExpression(n)&&ts.isPropertyAccessExpression(n.expression))members.push(n.expression.name.getStart(file))
-    ts.forEachChild(n,inside)
-  }
-  function visit(n:ts.Node){
-    if(offset<n.getStart(file)||offset>=n.end)return
-    const fn=ts.isVariableDeclaration(n)?n.initializer:n
-    if(fn&&(ts.isFunctionDeclaration(fn)||ts.isMethodDeclaration(fn)||ts.isArrowFunction(fn)||ts.isFunctionExpression(fn))&&fn.body&&offset<=fn.body.getStart(file)){
-      range={start:n.getStart(file),end:fn.body.end}
-      inside(fn.body);return
-    }
-    ts.forEachChild(n,visit)
-  }
-  visit(file)
-  return {range,members}
-}
-
 export function returnedHandler(code:string,offset:number,field:string){
   const file=ts.createSourceFile('source.ts',code,ts.ScriptTarget.Latest,true)
   for(const st of file.statements){
@@ -92,8 +69,25 @@ export function returnedHandler(code:string,offset:number,field:string){
     if(returns.length!==1||!obj||!ts.isObjectLiteralExpression(obj))continue
     const prop=obj.properties.find(p=>p.name?.getText(file)===field)
     if(!prop||obj.properties.slice(obj.properties.indexOf(prop)+1).some(ts.isSpreadAssignment))continue
-    const name=ts.isShorthandPropertyAssignment(prop)?field:ts.isPropertyAssignment(prop)&&ts.isIdentifier(prop.initializer)?prop.initializer.text:undefined
+    let name:string|undefined
+    let nextOffset:number|undefined
+    if(ts.isShorthandPropertyAssignment(prop))name=field
+    else if(ts.isPropertyAssignment(prop)){
+      const init=unwrap(prop.initializer)
+      if(ts.isIdentifier(init))name=init.text
+      else if(ts.isPropertyAccessExpression(init)&&ts.isIdentifier(init.expression)){
+        // 返回对象中的成员别名先查对象声明处的组合函数调用，再继续找被返回的实现。
+        const objectName=init.expression.text
+        const declaration=fn.body.statements.filter(ts.isVariableStatement).flatMap(s=>[...s.declarationList.declarations]).find(d=>ts.isIdentifier(d.name)&&d.name.text===objectName)
+        const call=declaration?.initializer&&unwrap(declaration.initializer)
+        if(call&&ts.isCallExpression(call)&&ts.isIdentifier(call.expression)){
+          name=init.name.text
+          nextOffset=call.expression.getStart(file)
+        }
+      }
+    }
     if(!name)continue
+    if(nextOffset!==undefined)return {next:{field:name,offset:nextOffset}}
     const start=fn.body.getStart(file)+1
     const inner=code.slice(start,fn.body.end-1)
     const result=handlerInfo(inner,name,false)

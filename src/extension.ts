@@ -1,8 +1,8 @@
 import * as v from 'vscode'
 import {renderPanel,type Section} from './panel'
 import {generationParams} from './agent'
-import {functionCalls,traceIntent,handlerInfo,returnedHandler} from './analysis'
-import { inScope, chatEndpoint, chatModel, trace, type Evidence, type Lookup } from './agent'
+import {traceIntent,handlerInfo,returnedHandler} from './analysis'
+import { inScope, chatEndpoint, chatModel, trace, symbolColumn, type Evidence, type AgentTools } from './agent'
 import path from 'node:path'
 import {exportedFunction,localComputed,lookupResult,collectionRules,collectionSource,requiredProps,bindings,rules,visible,interpolation,groupFindings,type Finding,type Anchor} from './analysis'
 
@@ -313,16 +313,18 @@ export function activate(ctx:v.ExtensionContext){
     const usage=result.rows[0]
     const intent=traceIntent(session.source,usage.offset)
     const bindings=intent==='执行流程'?[]:rows.filter(r=>r.binding)
-    // 没有父级时仍可追踪本地计算属性；已有多条传参时不允许从空泛的子组件入口猜测来源。
-    const choices=intent==='执行流程'?[usage]:bindings.length?[...bindings,...rows.filter(r=>r!==usage&&!r.binding)]:rows
-    const pick=await v.window.showQuickPick(choices.map(row=>({
+    // 有多条父级传参时先选分支；其余直接从当前选中位置开始，由 AI 自行取证。
+    const choices=bindings.length?bindings:[usage]
+    const options=choices.map(row=>({
       label:row.binding??row.text,
       description:v.workspace.asRelativePath(v.Uri.parse(row.uri)),
       detail:row.binding?'父组件传入 → '+session.prop:undefined,row
-    })),{title:'选择深度追踪分支 · '+url.host+' · '+model})
+    }))
+    const pick=options.length===1?options[0]:await v.window.showQuickPick(options,{title:'选择深度追踪分支 · '+url.host+' · '+model})
     if(!pick||session!==current||id!==generation)return
     const root=v.workspace.getWorkspaceFolder(session.d)
     if(!root||root.uri.scheme!=='file')return v.window.showWarningMessage('请打开本地工程目录。')
+    const rootUri=root.uri
     let apiKey:string|undefined
     if(url.protocol==='https:'){
       apiKey=await ctx.secrets.get(secretName(url))??await setKey(url)
@@ -343,13 +345,120 @@ export function activate(ctx:v.ExtensionContext){
       const listener=token.onCancellationRequested(()=>controller.abort())
       const timer=setTimeout(()=>controller.abort(new Error('模型追踪超时')),120000)
       try{
-        const allowed=async(uri:v.Uri)=>uri.scheme==='file'&&await inScope(root.uri.fsPath,uri.fsPath)
+        const rootPath=root.uri.fsPath
+        const relPath=(uri:v.Uri)=>path.relative(rootPath,uri.fsPath).split(path.sep).join('/')
+        const allowed=async(uri:v.Uri)=>uri.scheme==='file'&&await inScope(rootPath,uri.fsPath)
         function snippet(d:v.TextDocument,offset:number,range?:{start:number;end:number}):Evidence{
           const line=d.positionAt(offset).line,parts=[]
           const first=range?d.positionAt(range.start).line:Math.max(0,line-4)
           const last=range?Math.min(first+31,d.positionAt(range.end).line):Math.min(d.lineCount-1,line+4)
           for(let i=first;i<=last;i++)parts.push((i+1)+': '+d.lineAt(i).text.slice(0,300))
-          return {uri:key(d.uri),offset,line:line+1,snippet:parts.join('\n')}
+          return {uri:key(d.uri),path:relPath(d.uri),offset,line:line+1,snippet:parts.join('\n')}
+        }
+        function rangeSnippet(d:v.TextDocument,startLine:number,endLine:number):Evidence{
+          const parts=[]
+          for(let i=startLine-1;i<endLine;i++)parts.push((i+1)+': '+d.lineAt(i).text.slice(0,300))
+          return {uri:key(d.uri),path:relPath(d.uri),offset:d.offsetAt(new v.Position(startLine-1,0)),line:startLine,snippet:parts.join('\n')}
+        }
+        const cleanPath=(input:string)=>{
+          const value=input.trim().replaceAll('\\','/').replace(/^\.\/+/, '').replace(/\/+$/,'')
+          if(!value||path.isAbsolute(value)||/^[A-Za-z]:/.test(value)||value.split('/').some(s=>!s||s==='..'||s.startsWith('.')||s==='node_modules'))throw Error('请使用工作区内不含隐藏目录的相对源码路径')
+          return value
+        }
+        async function openTool(relInput:string){
+          const rel=cleanPath(relInput)
+          const fsPath=path.resolve(rootPath,rel)
+          const relative=path.relative(rootPath,fsPath)
+          if(!relative||path.isAbsolute(relative)||relative.startsWith('..'))throw Error('路径不在当前工作区内')
+          const uri=v.Uri.file(fsPath)
+          let readable=false
+          try{readable=await allowed(uri)}catch{}
+          if(!readable)throw Error('无法读取该源码文件：'+rel)
+          return {rel,uri,d:await v.workspace.openTextDocument(uri)}
+        }
+        let fileList:{uri:v.Uri;path:string}[]|undefined
+        async function sourceFiles(){
+          if(fileList)return fileList
+          const found=await v.workspace.findFiles(new v.RelativePattern(rootUri,'**/*.{vue,ts,tsx,js,jsx}'),'**/{node_modules,dist,build,.git,.tmp,coverage}/**')
+          const list:{uri:v.Uri;path:string}[]=[]
+          for(const uri of found){
+            const rel=relPath(uri)
+            if(!rel||rel.startsWith('..')||path.isAbsolute(rel)||rel.split('/').some(s=>s.startsWith('.')||s==='node_modules'))continue
+            let readable=false
+            try{readable=await allowed(uri)}catch{}
+            if(readable)list.push({uri,path:rel})
+          }
+          list.sort((a,b)=>a.path.localeCompare(b.path))
+          fileList=list
+          return list
+        }
+        const lookupTool=async(op:'definition'|'references',input:{path:string;line:number;symbol:string})=>{
+          const {d,rel}=await openTool(input.path)
+          if(!Number.isInteger(input.line)||input.line<1||input.line>d.lineCount)throw Error('行号超出文件范围（1-'+d.lineCount+'）')
+          const column=symbolColumn(d.lineAt(input.line-1).text,input.symbol)
+          if(column===undefined)throw Error('第 '+input.line+' 行没有唯一匹配 '+input.symbol+'，请先 read 核对表达式')
+          const offset=d.offsetAt(new v.Position(input.line-1,column))
+          progress.report({message:(op==='definition'?'定义：':'引用：')+input.symbol})
+          log('查询 '+op+' '+input.symbol+' · '+rel+':'+input.line+':'+(column+1))
+          const found=await locations(op==='definition'?'vscode.executeDefinitionProvider':'vscode.executeReferenceProvider',d,offset)
+          const rows:Evidence[]=[]
+          for(const hit of found){
+            signal.throwIfAborted()
+            if(rows.length===6)break
+            if(!await allowed(hit.uri))continue
+            const target=await v.workspace.openTextDocument(hit.uri)
+            const evidence=snippet(target,target.offsetAt(hit.range.start))
+            if(rows.some(r=>r.uri===evidence.uri&&r.offset===evidence.offset&&r.line===evidence.line))continue
+            rows.push(evidence)
+          }
+          log('返回 '+rows.length+' 个位置：'+rows.map(r=>(r.path??r.uri)+':'+r.line).join('、'))
+          return rows
+        }
+        const tools:AgentTools={
+          async search(query,filter){
+            const q=query.trim().toLowerCase()
+            if(!q)throw Error('query 不能为空')
+            let prefix=''
+            if(filter&&filter.trim()&&filter.trim()!=='.')prefix=cleanPath(filter)
+            progress.report({message:'搜索：'+query})
+            const hits:{path:string;line:number;text:string}[]=[]
+            let truncated=false
+            for(const file of await sourceFiles()){
+              if(prefix&&file.path!==prefix&&!file.path.startsWith(prefix+'/'))continue
+              signal.throwIfAborted()
+              const open=v.workspace.textDocuments.find(d=>key(d.uri)===key(file.uri))
+              const text=open?.getText()??Buffer.from(await v.workspace.fs.readFile(file.uri)).toString('utf8')
+              const lines=text.split(/\r?\n/)
+              for(let i=0;i<lines.length;i++){
+                if(!lines[i].toLowerCase().includes(q))continue
+                if(hits.length>=40){truncated=true;break}
+                hits.push({path:file.path,line:i+1,text:lines[i].trim().slice(0,240)})
+              }
+              if(truncated)break
+            }
+            log('搜索 '+query+(prefix?' · '+prefix:'')+' → '+hits.length+' 处'+(truncated?'（已截断）':''))
+            return {hits,truncated}
+          },
+          async read(filePath,startLine,endLine){
+            const {d}=await openTool(filePath)
+            const start=startLine===undefined?1:startLine
+            if(!Number.isInteger(start)||start<1||start>d.lineCount)throw Error('startLine 超出文件范围（1-'+d.lineCount+'）')
+            let end=endLine===undefined?Math.min(d.lineCount,start+79):endLine
+            if(!Number.isInteger(end)||end<start)throw Error('endLine 必须大于等于 startLine')
+            end=Math.min(end,d.lineCount)
+            if(end-start+1>120)throw Error('一次最多读取 120 行，请缩小范围')
+            progress.report({message:'读取：'+relPath(d.uri)+':'+start+'-'+end})
+            const evidence=rangeSnippet(d,start,end)
+            log('读取 '+evidence.path+':'+start+'-'+end)
+            return evidence
+          },
+          async definition(input){return lookupTool('definition',input)},
+          async references(input){return lookupTool('references',input)},
+          async resolve(filePath,line){
+            const {d}=await openTool(filePath)
+            if(!Number.isInteger(line)||line<1||line>d.lineCount)throw Error('行号超出文件范围（1-'+d.lineCount+'）')
+            return rangeSnippet(d,line,line)
+          }
         }
         if(!await allowed(v.Uri.parse(pick.row.uri)))throw Error('起点不在可读源码范围内')
         const originDoc=await doc(pick.row.uri)
@@ -363,46 +472,9 @@ export function activate(ctx:v.ExtensionContext){
           if(!await allowed(session.d))throw Error('使用位置不在可读源码范围内')
           branch={prop:session.prop,field:pick.row.binding,usage:snippet(await doc(usage.uri),usage.offset)}
         }
-        const lookup:Lookup=async(origin,op,symbol,line,column)=>{
-          const file=await doc(origin.uri)
-          const offset=column===undefined?origin.offset:file.offsetAt(new v.Position(line-1,column))
-          progress.report({message:(op==='definition'?'定义：':'引用：')+symbol})
-          log('查询 '+op+' '+symbol+' · '+v.workspace.asRelativePath(file.uri)+':'+line+':'+(file.positionAt(offset).character+1))
-          const hits=await locations(op==='definition'?'vscode.executeDefinitionProvider':'vscode.executeReferenceProvider',file,offset)
-          const rows:Evidence[]=[]
-          for(const h of hits){
-            signal.throwIfAborted()
-            if(rows.length===4)break
-            if(!await allowed(h.uri))continue
-            const d=await v.workspace.openTextDocument(h.uri)
-            rows.push(snippet(d,d.offsetAt(h.range.start)))
-          }
-          log('返回 '+rows.length+' 个位置：'+rows.map(r=>v.workspace.asRelativePath(v.Uri.parse(r.uri))+':'+r.line).join('、'))
-          return rows
-        }
-        const handler=intent==='执行流程'?rows[1]:undefined
-        let implementation:Evidence|undefined
-        const members:Evidence[]=[]
-        if(handler&&await allowed(v.Uri.parse(handler.uri))){
-          const file=await doc(handler.uri)
-          const info=functionCalls(file.getText(),handler.offset)
-          implementation=snippet(file,handler.offset,info.range)
-          for(const at of info.members.slice(0,3)){
-            signal.throwIfAborted()
-            const hits=await locations('vscode.executeDefinitionProvider',file,at)
-            if(hits.length!==1||!await allowed(hits[0].uri))continue
-            const target=await v.workspace.openTextDocument(hits[0].uri)
-            const offset=target.offsetAt(hits[0].range.start)
-            if(!/\.tsx?$/.test(target.uri.path))continue
-            const info=functionCalls(target.getText(),offset)
-            if(!info.range)continue
-            members.push(snippet(target,offset,info.range))
-            log('本地成员定义 '+v.workspace.asRelativePath(target.uri)+':'+(target.positionAt(offset).line+1))
-          }
-        }
         const params=generationParams(effort,maxTokens)
         log('生成参数 '+JSON.stringify(params))
-        const answer=await trace(start,lookup,chatModel(url,model,apiKey,log,params),signal,branch,focus,implementation,log,members)
+        const answer=await trace(start,tools,chatModel(url,model,apiKey,log,params),signal,branch,focus,log)
         log('完成 · '+answer.steps.length+' 步'+(answer.gap?' · 断点：'+answer.gap:''))
         if(job!==controller||id!==generation||signal.aborted)return
         const steps=await Promise.all(answer.steps.map(async ({uri,line,text,role})=>{
@@ -420,10 +492,22 @@ export function activate(ctx:v.ExtensionContext){
       }finally{clearTimeout(timer);listener.dispose();if(job===controller)job=undefined}
     })
   })
-  const invalidate=()=>{if(current){stopTrace();generation++;result=undefined;display(current.prop,'源码有变化，请重新分析。')}}
+  function resultSources(){
+    const uris=new Set<string>()
+    if(current)uris.add(key(current.d))
+    if(result)for(const row of result.rows)uris.add(row.uri)
+    for(const row of inferred)uris.add(row.uri)
+    return uris
+  }
+  // 只有当前结果展示的源码变化才使结果失效，浏览其他文件不打断探索。
+  const invalidate=(uri?:v.Uri)=>{
+    if(!current)return
+    if(uri&&!resultSources().has(key(uri)))return
+    stopTrace();generation++;result=undefined;display(current.prop,'源码有变化，请重新分析。')
+  }
   const watcher=v.workspace.createFileSystemWatcher('**/*.{ts,tsx,vue,json}')
   sub.push(watcher,watcher.onDidCreate(invalidate),watcher.onDidChange(invalidate),watcher.onDidDelete(invalidate),v.workspace.onDidChangeTextDocument(e=>{
-    if(e.contentChanges.length&&v.workspace.getWorkspaceFolder(e.document.uri)&&['typescript','vue','json','jsonc'].includes(e.document.languageId))invalidate()
+    if(e.contentChanges.length&&v.workspace.getWorkspaceFolder(e.document.uri)&&['typescript','vue','json','jsonc'].includes(e.document.languageId))invalidate(e.document.uri)
   }))
   sub.push(v.languages.registerCodeLensProvider({language:'vue',scheme:'file'},{provideCodeLenses(d){
     return Array.from(d.getText().matchAll(/\{\{\s*([A-Za-z_$][\w$]*)\s*\}\}/g),m=>{
