@@ -2,7 +2,7 @@ import * as v from 'vscode'
 import {renderPanel,type Section} from './panel'
 import {generationParams} from './agent'
 import {traceIntent,handlerInfo,returnedHandler} from './analysis'
-import { inScope, chatEndpoint, chatModel, trace, symbolColumn, type Evidence, type AgentTools } from './agent'
+import { inScope, inDocScope, chatEndpoint, chatModel, trace, symbolColumn, type Evidence, type AgentTools } from './agent'
 import path from 'node:path'
 import {exportedFunction,localComputed,lookupResult,collectionRules,collectionSource,requiredProps,bindings,rules,visible,interpolation,groupFindings,type Finding,type Anchor} from './analysis'
 
@@ -365,7 +365,54 @@ export function activate(ctx:v.ExtensionContext){
           if(!value||path.isAbsolute(value)||/^[A-Za-z]:/.test(value)||value.split('/').some(s=>!s||s==='..'||s.startsWith('.')||s==='node_modules'))throw Error('请使用工作区内不含隐藏目录的相对源码路径')
           return value
         }
+        async function discoverDocs(sourceUri:v.Uri){
+          const docs:string[]=[]
+          const fileUri=(rel:string)=>v.Uri.file(path.resolve(rootPath,rel))
+          const isFile=async(uri:v.Uri)=>{
+            try{return ((await v.workspace.fs.stat(uri)).type & v.FileType.File)!==0}catch{return false}
+          }
+          const context='.codestable/requirements/CONTEXT.md'
+          if(await isFile(fileUri(context)))docs.push(context)
+          const sourceRel=relPath(sourceUri)
+          const pkg=sourceRel.split('/')[0]
+          const dir='.codestable/requirements/contexts'
+          try{
+            const entries=await v.workspace.fs.readDirectory(fileUri(dir))
+            for(const [name,type] of entries){
+              if(!(type & v.FileType.File)||!name.endsWith('.md'))continue
+              const rel=dir+'/'+name
+              let matched=!!pkg&&name.startsWith(pkg+'-')
+              if(!matched){
+                try{
+                  const text=Buffer.from(await v.workspace.fs.readFile(fileUri(rel))).toString('utf8')
+                  const front=/^---\r?\n([\s\S]*?)\r?\n---/.exec(text)
+                  if(front){
+                    let inPaths=false
+                    for(const line of front[1].split(/\r?\n/)){
+                      if(/^code-paths:\s*$/.test(line)){inPaths=true;continue}
+                      if(!inPaths)continue
+                      const hit=/^\s*-\s*(\S+)\s*$/.exec(line)
+                      if(!hit){inPaths=false;continue}
+                      const prefix=hit[1].replace(/^\.\//,'').replace(/\/$/,'')
+                      if(prefix&&(sourceRel===prefix||sourceRel.startsWith(prefix+'/'))){matched=true;break}
+                    }
+                  }
+                }catch{}
+              }
+              if(matched&&!docs.includes(rel))docs.push(rel)
+            }
+          }catch{}
+          return docs
+        }
         async function openTool(relInput:string){
+          const normalized=relInput.trim().replaceAll('\\','/').replace(/^\.\/+/,'').replace(/\/+$/,'')
+          if(/^\.codestable\/(?:requirements|architecture)\/.*\.md$/i.test(normalized)){
+            const uri=v.Uri.file(path.resolve(rootPath,normalized))
+            let readable=false
+            try{readable=await inDocScope(rootPath,uri.fsPath)}catch{}
+            if(!readable)throw Error('无法读取业务文档：'+normalized)
+            return {rel:normalized,uri,d:await v.workspace.openTextDocument(uri)}
+          }
           const rel=cleanPath(relInput)
           const fsPath=path.resolve(rootPath,rel)
           const relative=path.relative(rootPath,fsPath)
@@ -472,9 +519,11 @@ export function activate(ctx:v.ExtensionContext){
           if(!await allowed(session.d))throw Error('使用位置不在可读源码范围内')
           branch={prop:session.prop,field:pick.row.binding,usage:snippet(await doc(usage.uri),usage.offset)}
         }
+        const docs=await discoverDocs(v.Uri.parse(pick.row.uri))
+        if(docs.length)log('业务文档 '+docs.join('、'))
         const params=generationParams(effort,maxTokens)
         log('生成参数 '+JSON.stringify(params))
-        const answer=await trace(start,tools,chatModel(url,model,apiKey,log,params),signal,branch,focus,log)
+        const answer=await trace(start,tools,chatModel(url,model,apiKey,log,params),signal,branch,focus,log,docs)
         log('完成 · '+answer.steps.length+' 步'+(answer.gap?' · 断点：'+answer.gap:''))
         if(job!==controller||id!==generation||signal.aborted)return
         const steps=await Promise.all(answer.steps.map(async ({uri,line,text,role})=>{

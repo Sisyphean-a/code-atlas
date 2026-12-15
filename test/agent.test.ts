@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import {createServer} from 'node:http'
 import {once} from 'node:events'
 import path from 'node:path'
-import {inScope,chatEndpoint,chatModel,generationParams,trace,symbolColumn,type Evidence,type AgentTools} from '../src/agent'
+import {inScope,inDocScope,chatEndpoint,chatModel,generationParams,trace,symbolColumn,type Evidence,type AgentTools} from '../src/agent'
 import {traceIntent,handlerInfo,returnedHandler} from '../src/analysis'
 
 const start:Evidence={uri:'file:///demo/src/Page.vue',path:'src/Page.vue',offset:12,line:5,snippet:'5: {{ label }}'}
@@ -33,6 +33,13 @@ test('成员表达式按完整路径定位，行内歧义不猜测',()=>{
   assert.equal(symbolColumn(line,'open'),undefined)
   const optional='const text = props?.product?.amountText?.trim()'
   assert.equal(symbolColumn(optional,'props.product.amountText'),optional.indexOf('amountText'))
+})
+
+test('业务文档只允许读取 .codestable 的需求与架构 Markdown',async()=>{
+  const root=path.resolve('.')
+  assert.equal(await inDocScope(root,path.join(root,'.codestable','requirements','CONTEXT.md')),true)
+  assert.equal(await inDocScope(root,path.join(root,'.codestable','attention.md')),false)
+  assert.equal(await inDocScope(root,path.join(root,'src','agent.ts')),false)
 })
 
 test('格式错误时仍记录发送上下文、模型原文和解析异常',async()=>{
@@ -106,6 +113,7 @@ test('AI 可按需搜索、读取并查询定义，最终步骤核对真实源�
     const request=JSON.parse(messages.at(-1)!.content)
     round++
     if(round===1){
+      assert.deepEqual(request.docs,['.codestable/requirements/CONTEXT.md'])
       assert.deepEqual(request.context.map((e:{path:string;line:number})=>[e.path,e.line]),[['src/Page.vue',5]])
       return JSON.stringify({action:'search',query:'displayAmountText',path:'src'})
     }
@@ -122,7 +130,7 @@ test('AI 可按需搜索、读取并查询定义，最终步骤核对真实源�
       return JSON.stringify({action:'finish',summary:'金额来自接口数据转换',steps:[{path:'src/Api.ts',line:9,kind:'request',text:'读取接口金额字段'}],gap:''})
     }
     throw Error('多余轮次')
-  },new AbortController().signal,undefined,{symbol:'displayAmountText',intent:'数据来源',column:1})
+  },new AbortController().signal,undefined,{symbol:'displayAmountText',intent:'数据来源',column:1},undefined,['.codestable/requirements/CONTEXT.md'])
   assert.deepEqual(calls,['search:displayAmountText:src','read:src/Card.vue:18:30','definition:src/Card.vue:22:props.product.amountText'])
   assert.equal(answer.summary,'金额来自接口数据转换')
   assert.equal(answer.steps[0].path,'src/Api.ts')

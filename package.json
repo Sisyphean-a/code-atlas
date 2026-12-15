@@ -3,7 +3,7 @@
   "displayName": "Code Atlas",
   "description": "在 Vue 模板中追踪文案来源与场景分支",
   "publisher": "code-atlas-local",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "private": true,
   "engines": {
     "vscode": "^1.100.0"
