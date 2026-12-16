@@ -7,6 +7,7 @@ import {traceIntent,interpolation,groupFindings,visible,type Finding,type Anchor
 import {explore} from './local-explore'
 import {createWorkspaceTools} from './workspace-tools'
 import {WorkspaceCache} from './workspace-cache'
+import {WorkspaceRelationIndex} from './workspace-index'
 import {doc,key} from './vscode-api'
 
 const ns='codeAtlas.'
@@ -19,6 +20,8 @@ export function activate(ctx:v.ExtensionContext){
   sub.push(output)
   let traceId=0
   const cache=new WorkspaceCache()
+  const relationIndex=new WorkspaceRelationIndex()
+  sub.push(relationIndex)
   let current:Entry|undefined,result:Awaited<ReturnType<typeof explore>>,generation=0
   const past:Entry[]=[],future:Entry[]=[],history:Entry[]=[]
   let origin:Entry|undefined
@@ -260,13 +263,41 @@ export function activate(ctx:v.ExtensionContext){
             log('预取定义失败 '+String(error))
           }
         }
+        const indexed:Evidence[]=[]
+        try{
+          const matches=await relationIndex.lookup(root,v.Uri.parse(pick.row.uri),start.line,focus?.symbol??pick.row.text)
+          const seenLines=new Set<string>()
+          for(const match of matches){
+            if(match.path===start.path&&match.line===start.line)continue
+            const uri=v.Uri.file(path.resolve(workspace.rootPath,match.path))
+            if(!await workspace.allowed(uri))continue
+            const file=await doc(key(uri))
+            if(match.line<1||match.line>file.lineCount)continue
+            const lineKey=key(uri)+':'+match.line
+            if(seenLines.has(lineKey))continue
+            seenLines.add(lineKey)
+            indexed.push(workspace.rangeSnippet(file,Math.max(1,match.line-2),Math.min(file.lineCount,match.line+8)))
+            if(indexed.length>=6)break
+          }
+          if(matches.length)log('关系索引 '+matches.length+' 处候选 → 预取 '+indexed.length+' 处')
+        }catch(error){
+          log('关系索引预取失败 '+String(error))
+        }
         const docs=await workspace.discoverDocs(v.Uri.parse(pick.row.uri))
         if(docs.length)log('业务文档 '+docs.join('、'))
         const docEvidence=await workspace.preloadDocs(docs,[start.path??'',focus?.symbol??'',intent])
         if(docEvidence.length)log('预加载业务文档 '+docEvidence.map(e=>e.path).join('、'))
         const params=generationParams(effort,maxTokens)
         log('生成参数 '+JSON.stringify(params))
-        const answer=await trace(start,workspace.tools,chatModel(url,model,apiKey,log,params),signal,branch,focus,log,docs,[...extras,...docEvidence])
+        const mergedExtras:Evidence[]=[]
+        const seenExtras=new Set<string>()
+        for(const evidence of [...extras,...indexed]){
+          const id=evidence.uri+':'+evidence.line
+          if(seenExtras.has(id))continue
+          seenExtras.add(id)
+          mergedExtras.push(evidence)
+        }
+        const answer=await trace(start,workspace.tools,chatModel(url,model,apiKey,log,params),signal,branch,focus,log,docs,[...mergedExtras,...docEvidence])
         log('完成 · '+answer.steps.length+' 步'+(answer.gap?' · 断点：'+answer.gap:''))
         if(job!==controller||id!==generation||signal.aborted)return
         const steps=await Promise.all(answer.steps.map(async ({uri,line,text,role})=>{
@@ -297,24 +328,26 @@ export function activate(ctx:v.ExtensionContext){
     if(uri&&!resultSources().has(key(uri)))return
     stopTrace();generation++;result=undefined;display(current.prop,'源码有变化，请重新分析。')
   }
-  const changed=(isChange:boolean)=>(uri?:v.Uri)=>{
-    if(!isChange)cache.clear('files')
+  const changed=(operation:'create'|'change'|'delete')=>(uri?:v.Uri)=>{
+    if(operation!=='change')cache.clear('files')
     if(uri){
       if(/\.md$/i.test(uri.path))cache.clear('docs')
       else if(/\.(?:tsx?|jsx?|vue|json)$/i.test(uri.path))cache.clear('lookups')
+      if(/\.(?:tsx?|jsx?|vue)$/i.test(uri.path))void relationIndex.onFileChanged(uri,operation==='delete')
     }else{
       cache.clear('docs');cache.clear('lookups')
     }
     invalidate(uri)
   }
   const watcher=v.workspace.createFileSystemWatcher('**/*.{ts,tsx,js,jsx,vue,json,md}')
-  sub.push(watcher,watcher.onDidCreate(changed(false)),watcher.onDidChange(changed(true)),watcher.onDidDelete(changed(false)),v.workspace.onDidChangeTextDocument(e=>{
+  sub.push(watcher,watcher.onDidCreate(changed('create')),watcher.onDidChange(changed('change')),watcher.onDidDelete(changed('delete')),v.workspace.onDidChangeTextDocument(e=>{
     if(!e.contentChanges.length||!v.workspace.getWorkspaceFolder(e.document.uri))return
     const language=e.document.languageId
     if(language==='markdown'){
       cache.clear('docs');invalidate(e.document.uri)
     }else if(['typescript','typescriptreact','javascript','javascriptreact','vue','json','jsonc'].includes(language)){
       cache.clear('lookups');invalidate(e.document.uri)
+      if(/\.(?:tsx?|jsx?|vue)$/i.test(e.document.uri.path))relationIndex.scheduleDocument(e.document)
     }
   }))
 }

@@ -225,6 +225,22 @@ test('完成时无法核实的源码位置会要求模型修正',async()=>{
   assert.equal(answer.steps[0].line,9)
 })
 
+test('顶层动作数组可执行，JSON 后的异常标记会被忽略',async()=>{
+  let round=0,reads=0
+  const result=await trace(start,workspace({
+    read:async(filePath,startLine=1)=>{reads++;return {uri:'file:///demo/'+filePath,path:filePath,offset:0,line:startLine,snippet:startLine+': read'}}
+  }),async messages=>{
+    round++
+    if(round===1)return '[{"action":"read","path":"src/a.ts","startLine":1,"endLine":2}]</｜｜DSML｜｜parameter>\n</｜｜DSML｜｜calls>'
+    const request=JSON.parse(messages.at(-1)!.content)
+    assert.deepEqual(request.context.map((e:{path:string})=>e.path),['src/a.ts'])
+    return JSON.stringify({action:'finish',summary:'已读取',steps:[{path:'src/a.ts',line:1,kind:'source',text:'源码'}],gap:''})
+  },new AbortController().signal)
+  assert.equal(round,2)
+  assert.equal(reads,1)
+  assert.equal(result.summary,'已读取')
+})
+
 test('动作 JSON 后附带说明文字时只执行该动作',async()=>{
   let searched=false,round=0
   const result=await trace(start,workspace({

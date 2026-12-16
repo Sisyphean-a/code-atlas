@@ -10,8 +10,8 @@
 
 ## 当前实现分层
 
-- **无 VSCode 依赖的分析与模型层**：`src/analysis.ts` 负责 Vue 模板方向、事件处理函数定位与结果分组；`src/value-rules.ts` 负责文案、集合和条件取值规则；`src/model.ts` 负责模型端点、生成参数与 HTTP 调用；`src/agent.ts` 定义只读工具契约（含批量查询与 `inspect`）、提示词、JSON 动作解析和追踪循环。
-- **VSCode 适配层**：`src/vscode-api.ts` 封装文档与位置查询；`src/local-explore.ts` 组合本地快速探索；`src/workspace-tools.ts` 提供搜索（前几条带上下文）、读取、定义/引用/`inspect`、业务文档发现与选择性内容预加载、路径范围校验（搜索在检测到本机 `rg` 时通过 `src/file-search.ts` 加速，否则内置扫描）；`src/workspace-cache.ts` 按 files/docs/lookups 分类缓存文件列表、文档和定义引用结果并分别失效；`src/panel.ts` 渲染结果面板；`src/extension.ts` 负责激活、命令注册、首轮预取、会话状态与失效联动。
+- **无 VSCode 依赖的分析与模型层**：`src/analysis.ts` 负责 Vue 模板方向、事件处理函数定位与结果分组；`src/value-rules.ts` 负责文案、集合和条件取值规则；`src/model.ts` 负责模型端点、生成参数与 HTTP 调用；`src/agent.ts` 定义只读工具契约（含批量查询与 `inspect`）、提示词、JSON 动作解析和追踪循环；`src/project-index.ts` 解析包级组件/props/事件/导入/符号/属性/接口关系并提供包内查询。
+- **VSCode 适配层**：`src/vscode-api.ts` 封装文档与位置查询；`src/local-explore.ts` 组合本地快速探索；`src/workspace-index.ts` 按最近 `package.json` 划分包边界、懒构建包索引并在文件变化后增量更新；`src/workspace-tools.ts` 提供搜索（前几条带上下文）、读取、定义/引用/`inspect`、业务文档发现与选择性内容预加载、路径范围校验（搜索在检测到本机 `rg` 时通过 `src/file-search.ts` 加速，否则内置扫描）；`src/workspace-cache.ts` 按 files/docs/lookups 分类缓存文件列表、文档和定义引用结果并分别失效；`src/panel.ts` 渲染结果面板；`src/extension.ts` 负责激活、命令注册、索引预取、会话状态与失效联动。
 
 ## 分析契约
 
