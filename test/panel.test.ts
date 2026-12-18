@@ -2,6 +2,22 @@ import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {renderPanel} from '../src/panel'
 import type {Finding} from '../src/analysis'
+import {selectFunction} from '../src/lesson'
+
+test('函数讲解中的行内代码、问题和示例不执行 HTML，折叠内容仍指向原函数行号',()=>{
+  const source='const other = 1; function f() {\r\n  return 1\r\n}'
+  const target=selectFunction(source,source.indexOf('return'),source.indexOf('1\r'))!
+  const answer={
+    summary:'返回 `<img onerror=alert()>`',
+    steps:[{line:1,text:'调用 `f()`'}],
+    concepts:[{line:2,question:'</summary><script>bad()</script>',text:'**<iframe>**'}],
+    example:{line:2,text:'结果为 1',code:'</code></pre><img src=x>'}
+  }
+  const {html,targets}=renderPanel('','','',[],1,{target,answer,uri:'file:///demo.ts',file:'demo.ts'})
+  assert.doesNotMatch(html,/<img|<iframe|<script>bad/)
+  assert.match(html,/&lt;img onerror=alert\(\)&gt;/)
+  assert.deepEqual(targets.map(t=>t.offset),[source.indexOf('function'),source.indexOf('  return'),source.indexOf('  return')])
+})
 
 test('文案和模型输出只作为文本，跳转使用当前结果中的源码位置',()=>{
   const label='<b>中文 & 选项</b>'

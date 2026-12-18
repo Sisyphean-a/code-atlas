@@ -1,7 +1,28 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {requiredProps,bindings,visible,interpolation,groupFindings} from '../src/analysis'
+import {typescriptTarget,requiredProps,bindings,visible,interpolation,groupFindings} from '../src/analysis'
 import {exportedFunction,localComputed,lookupResult,collectionRules,collectionSource,rules} from '../src/value-rules'
+
+test('TS 同行同名的声明、成员调用和读取按光标位置区分，拒绝非符号选区',()=>{
+  const source="const save = api.save(saveData); log(save, 'save') // save"
+  const at=source.indexOf('save',source.indexOf('api'))
+  assert.deepEqual(typescriptTarget(source,at+2),{prop:'save',offset:at,intent:'函数逻辑',declaration:false})
+  const first=source.indexOf('save')
+  assert.equal(typescriptTarget(source,first,first+4)?.intent,'数据去向')
+  assert.equal(typescriptTarget(source,source.indexOf('save,'))?.intent,'数据来源')
+  assert.equal(typescriptTarget(source,source.indexOf("'save'")+2),undefined)
+  assert.equal(typescriptTarget(source,source.lastIndexOf('save')),undefined)
+  assert.equal(typescriptTarget(source,at,at+2),undefined)
+})
+
+test('TS 函数声明、箭头函数与方法从实现追逻辑，参数声明追去向',()=>{
+  for(const source of ['function run() {}','const run = () => 1','class A { run() {} }']){
+    assert.deepEqual(typescriptTarget(source,source.indexOf('run')),{prop:'run',offset:source.indexOf('run'),intent:'函数逻辑',declaration:true})
+  }
+  const source='function price(金额: number) { return 金额 * 2 }'
+  assert.equal(typescriptTarget(source,source.indexOf('金额'))?.intent,'数据去向')
+  assert.equal(typescriptTarget(source,source.lastIndexOf('金额'))?.intent,'数据来源')
+})
 
 test('插值内空白、括号、变量及行尾都指向同一文案，空行不串选',()=>{
   const line='  {{ buttonLabel }}'

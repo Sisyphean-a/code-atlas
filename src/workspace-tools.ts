@@ -3,7 +3,7 @@ import path from 'node:path'
 import {inScope,inDocScope,symbolColumn,type Evidence,type AgentTools} from './agent'
 import {searchWithRipgrep} from './file-search'
 import {WorkspaceCache} from './workspace-cache'
-import {key,locations} from './vscode-api'
+import {key,symbolPreview} from './vscode-api'
 
 export type WorkspaceToolsHost = {
   root:v.WorkspaceFolder
@@ -18,6 +18,7 @@ export type WorkspaceToolset = {
   relPath:(uri:v.Uri)=>string
   allowed:(uri:v.Uri)=>Promise<boolean>
   snippet:(d:v.TextDocument,offset:number,range?:{start:number;end:number})=>Evidence
+  definitionSnippet:(d:v.TextDocument,offset:number)=>Evidence
   rangeSnippet:(d:v.TextDocument,startLine:number,endLine:number)=>Evidence
   discoverDocs:(sourceUri:v.Uri)=>Promise<string[]>
   preloadDocs:(docs:string[],hints?:string[])=>Promise<Evidence[]>
@@ -237,19 +238,9 @@ export function createWorkspaceTools({root,signal,log,progress,cache}:WorkspaceT
     log('查询 '+op+' '+input.symbol+' · '+rel+':'+input.line+':'+(column+1))
     const cacheKey=rootPath+'|'+op+'|'+rel+'|'+input.line+'|'+input.symbol
     const rows=await cache.get('lookups',cacheKey,async()=>{
-      const found=await locations(op==='definition'?'vscode.executeDefinitionProvider':'vscode.executeReferenceProvider',d,offset)
-      const evidenceRows:Evidence[]=[]
-      for(const hit of found){
-        signal.throwIfAborted()
-        if(evidenceRows.length>=(op==='definition'?4:6))break
-        if(!await allowed(hit.uri))continue
-        const target=await v.workspace.openTextDocument(hit.uri)
-        const at=target.offsetAt(hit.range.start)
-        const evidence=op==='definition'?definitionSnippet(target,at):snippet(target,at)
-        if(evidenceRows.some(r=>r.uri===evidence.uri&&r.offset===evidence.offset&&r.line===evidence.line))continue
-        evidenceRows.push(evidence)
-      }
-      return evidenceRows
+      const found=await symbolPreview(rootPath,op,d,offset,()=>!signal.aborted)
+      signal.throwIfAborted()
+      return found.map(({file,offset})=>op==='definition'?definitionSnippet(file,offset):snippet(file,offset))
     })
     log('返回 '+rows.length+' 个位置：'+rows.map(r=>(r.path??r.uri)+':'+r.line).join('、'))
     return rows
@@ -334,5 +325,5 @@ export function createWorkspaceTools({root,signal,log,progress,cache}:WorkspaceT
       return rangeSnippet(d,line,line)
     }
   }
-  return {rootPath,relPath,allowed,snippet,rangeSnippet,discoverDocs,preloadDocs,tools}
+  return {rootPath,relPath,allowed,snippet,definitionSnippet,rangeSnippet,discoverDocs,preloadDocs,tools}
 }

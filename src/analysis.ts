@@ -9,6 +9,33 @@ function unwrap(n:ts.Expression):ts.Expression {
   return n
 }
 
+// 只接受真实标识符，避免把注释、字符串或同一行的另一个同名符号作为起点。
+export function typescriptTarget(source:string,start:number,end=start){
+  const file=syntax(source)
+  function find(node:ts.Node):ts.Identifier|undefined{
+    if(start<node.pos||end>node.end)return
+    if(ts.isIdentifier(node)){
+      const at=node.getStart(file)
+      if(start===end?start>=at:start===at&&end===node.end)return node
+      return
+    }
+    return node.forEachChild(find)
+  }
+  const id=find(file)
+  if(!id)return
+  const parent=id.parent
+  const declaration=(ts.isFunctionDeclaration(parent)||ts.isFunctionExpression(parent)||ts.isMethodDeclaration(parent)||
+    ts.isVariableDeclaration(parent)||ts.isParameter(parent)||ts.isBindingElement(parent)||
+    ts.isPropertyDeclaration(parent)||ts.isPropertyAssignment(parent))&&parent.name===id
+  let callee:ts.Expression=ts.isPropertyAccessExpression(parent)&&parent.name===id?parent:id
+  while(ts.isParenthesizedExpression(callee.parent)||ts.isNonNullExpression(callee.parent))callee=callee.parent
+  const call=(ts.isCallExpression(callee.parent)||ts.isNewExpression(callee.parent))&&callee.parent.expression===callee
+  const init=declaration&&'initializer' in parent&&parent.initializer?unwrap(parent.initializer):undefined
+  const fn=declaration&&(ts.isFunctionLike(parent)||!!init&&(ts.isArrowFunction(init)||ts.isFunctionExpression(init)))
+  const intent=fn||call?'函数逻辑':declaration?'数据去向':'数据来源'
+  return {prop:id.getText(file),offset:id.getStart(file),intent,declaration}
+}
+
 export function traceIntent(source:string,offset:number){
   const root=parse(source,{parseMode:'sfc',onError:()=>{}})
   function visit(nodes:typeof root.children):string|undefined{

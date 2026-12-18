@@ -1,10 +1,11 @@
 import * as v from 'vscode'
 import path from 'node:path'
-import {renderPanel,type Section} from './panel'
+import {renderPanel,type Section,type LessonView} from './panel'
 import {chatEndpoint,chatModel,generationParams} from './model'
 import {trace,type Evidence,type TraceRole} from './agent'
-import {traceIntent,interpolation,groupFindings,visible,type Finding,type Anchor} from './analysis'
+import {typescriptTarget,traceIntent,interpolation,groupFindings,visible,type Finding,type Anchor} from './analysis'
 import {explore} from './local-explore'
+import {selectFunction,teach,type LessonTarget,type Lesson} from './lesson'
 import {createWorkspaceTools} from './workspace-tools'
 import {WorkspaceCache} from './workspace-cache'
 import {WorkspaceRelationIndex} from './workspace-index'
@@ -12,13 +13,14 @@ import {doc,key} from './vscode-api'
 
 const ns='codeAtlas.'
 
-type Entry={d:v.Uri;prop:string;offset:number;source:string;scene?:string;focus?:Anchor}
+type Entry={d:v.Uri;prop:string;offset:number;source:string;intent:string;declaration?:boolean;lesson?:{target:LessonTarget;answer?:Lesson};scene?:string;focus?:Anchor}
 
 export function activate(ctx:v.ExtensionContext){
   const sub=ctx.subscriptions
   const output=v.window.createOutputChannel('Code Atlas · 追踪日志')
   sub.push(output)
   let traceId=0
+  const backgrounds=new Map<string,string>()
   const cache=new WorkspaceCache()
   const relationIndex=new WorkspaceRelationIndex()
   sub.push(relationIndex)
@@ -35,8 +37,8 @@ export function activate(ctx:v.ExtensionContext){
   let revision=0
   let targets:Finding[]=[]
   let page=renderPanel('Code Atlas','尚未开始探索。','',[],revision)
-  function display(title:string,notice:string,sections:Section[]=[],reason=''){
-    page=renderPanel(title,notice,reason,sections,++revision)
+  function display(title:string,notice:string,sections:Section[]=[],reason='',lesson?:LessonView){
+    page=renderPanel(title,notice,reason,sections,++revision,lesson)
     targets=page.targets
     if(panel)panel.webview.html=page.html
   }
@@ -45,7 +47,9 @@ export function activate(ctx:v.ExtensionContext){
       panel=view
       view.webview.options={enableScripts:true,localResourceRoots:[]}
       const listener=view.webview.onDidReceiveMessage(msg=>{
-        if(panel!==view||msg?.revision!==revision||!Number.isInteger(msg.id))return
+        if(panel!==view||msg?.revision!==revision)return
+        if(msg.adjust===true&&current?.lesson&&result){void runModel('adjust');return}
+        if(!Number.isInteger(msg.id))return
         const row=targets[msg.id]
         if(row)void v.commands.executeCommand(ns+'jump',row,generation)
       })
@@ -65,10 +69,14 @@ export function activate(ctx:v.ExtensionContext){
     if(inferred.length){
       const entries=inferred.map(r=>({...sourceItem(r,r.text),role:r.role}))
       const keySteps=entries.filter(e=>e.role!=='pass')
-      sections.push({title:traceIntent(current.source,result.rows[0].offset),expanded:true,inferred:true,conclusion,entries:keySteps.length?keySteps:entries})
+      sections.push({title:current.intent,expanded:true,inferred:true,conclusion,entries:keySteps.length?keySteps:entries})
       if(keySteps.length&&keySteps.length<entries.length)sections.push({title:'完整传递路径',expanded:false,inferred:true,entries})
       const warnings=result.warnings.filter(w=>w!=='已找到传值关系，尚未解析出固定文案。')
       display(current.prop+(scene?' · '+scene:''),warnings.join('\n'),sections,gap)
+      return
+    }
+    if(current.lesson){
+      display(current.prop,'',[],gap,{...current.lesson,uri:key(current.d),file:path.basename(current.d.path)})
       return
     }
     const groups=groupFindings(visible(result.rows,scene))
@@ -86,7 +94,7 @@ export function activate(ctx:v.ExtensionContext){
       if(rows.length)sections.push({title,expanded,entries:rows.map(r=>sourceItem(r,r.value??r.text))})
     }
     append('场景待确认',groups.other,!inferred.length&&!groups.scenes.size)
-    if(!inferred.length||groups.path.length>1)append(traceIntent(current.source,result.rows[0].offset)==='执行流程'?'事件与调用位置':'传递路径与赋值位置',groups.path,!inferred.length&&!groups.scenes.size&&!groups.other.length)
+    if(!inferred.length||groups.path.length>1)append(current.declaration!==undefined?'符号位置预览':current.intent==='执行流程'?'事件与调用位置':'传递路径与赋值位置',groups.path,!inferred.length&&!groups.scenes.size&&!groups.other.length)
     append('判断依据',groups.checks)
     const warnings=result.warnings.filter(w=>!((gap||inferred.length)&&w==='已找到传值关系，尚未解析出固定文案。'))
     display(current.prop+(scene?' · '+scene:''),warnings.join('\n'),sections,gap)
@@ -105,8 +113,10 @@ export function activate(ctx:v.ExtensionContext){
       await v.commands.executeCommand('codeAtlas.paths.focus')
       const d=await v.workspace.openTextDocument(e.d)
       if(id!==generation)return
-      if(d.getText()!==e.source){display(e.prop,'起点已改变，请重新选择文案。');return}
-      const next=await explore(d,e.prop,e.offset,()=>id===generation)
+      if(d.getText()!==e.source){display(e.prop,'起点已改变，请重新选择源码位置。');return}
+      const next=e.lesson
+        ?{rows:[{uri:key(d.uri),offset:e.offset,text:e.prop,kind:'path' as const}],warnings:[]}
+        :await explore(d,e.prop,e.offset,()=>id===generation,e.declaration)
       if(!next||id!==generation)return
       result=next;origin=e;draw()
       return next.rows
@@ -116,21 +126,36 @@ export function activate(ctx:v.ExtensionContext){
   async function exploreAndTrace(e:Entry){
     const rows=await run(e)
     if(!rows)return
-    await v.commands.executeCommand(ns+'deepTrace')
+    if(e.lesson)await runModel('lesson')
+    else await v.commands.executeCommand(ns+'deepTrace')
     return rows
   }
   function command(name:string,fn:(...args:any[])=>unknown){sub.push(v.commands.registerCommand(ns+name,fn))}
   command('explore',async (uri?:v.Uri,pos?:v.Position)=>{
     const editor=v.window.activeTextEditor
-    if(!editor||editor.document.languageId!=='vue'||(uri instanceof v.Uri && key(uri)!==key(editor.document.uri)))return v.window.showWarningMessage('请在 Vue 模板中选择文案属性。')
+    if(!editor||!['vue','typescript'].includes(editor.document.languageId)||(uri instanceof v.Uri && key(uri)!==key(editor.document.uri)))return v.window.showWarningMessage('请在 Vue 模板或 TypeScript 文件中选择符号。')
     const d=editor.document
-    const p=pos??editor.selection.active
-    const col=interpolation(d.lineAt(p).text,p.character)
+    const source=d.getText()
     const selection=editor.selection
+    const p=pos??selection.active
+    if(!pos&&!selection.isEmpty&&!/^[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*$/u.test(d.getText(selection))){
+      const target=selectFunction(source,d.offsetAt(selection.start),d.offsetAt(selection.end),d.languageId==='vue')
+      if(!target)return v.window.showWarningMessage('请在同一个函数内选中代码，或选中完整函数。')
+      const e={d:d.uri,source,prop:target.name,offset:target.offset,intent:'函数逻辑',lesson:{target}}
+      remember(e);return exploreAndTrace(e)
+    }
+    if(d.languageId==='typescript'){
+      const target=pos?typescriptTarget(source,d.offsetAt(pos)):typescriptTarget(source,d.offsetAt(selection.start),d.offsetAt(selection.end))
+      if(!target)return v.window.showWarningMessage('请将光标放在 TypeScript 标识符上，或完整选中一个名称。')
+      const e={d:d.uri,source,...target}
+      remember(e);return exploreAndTrace(e)
+    }
+    const col=interpolation(d.lineAt(p).text,p.character)
     const range=!pos&&!selection.isEmpty&&/^[A-Za-z_$][\w$]*$/.test(d.getText(selection))
       ? selection : d.getWordRangeAtPosition(col===undefined?p:p.with(p.line,col),/[A-Za-z_$][\w$]*/g)
     if(!range)return v.window.showWarningMessage('请把光标放在 {{ 文案变量 }} 内，或选中变量名后重试。')
-    const e={d:d.uri,prop:d.getText(range),offset:d.offsetAt(range.start),source:d.getText()}
+    const offset=d.offsetAt(range.start)
+    const e={d:d.uri,prop:d.getText(range),offset,source,intent:traceIntent(source,offset)}
     remember(e);return exploreAndTrace(e)
   })
   command('jump',async (row:Finding,id:number)=>{
@@ -147,7 +172,7 @@ export function activate(ctx:v.ExtensionContext){
     return visible(result.rows,current.scene)
   })
   async function restore(e:Entry){
-    const reusable=result&&origin&&key(e.d)===key(origin.d)&&e.offset===origin.offset&&e.source===origin.source
+    const reusable=result&&origin&&key(e.d)===key(origin.d)&&e.offset===origin.offset&&e.source===origin.source&&e.lesson===origin.lesson
     if(reusable){stopTrace();current=e;draw()}else await run(e)
     if(!result||current!==e)return
     const target=reusable&&e.focus&&result.rows.some(r=>r.uri===e.focus!.uri&&r.offset===e.focus!.offset)
@@ -188,8 +213,11 @@ export function activate(ctx:v.ExtensionContext){
     void v.window.showInformationMessage('已清除此地址的 API Key。')
   })
   command('showTraceLog',()=>output.show(true))
-  command('deepTrace',async()=>{
-    if(!v.workspace.isTrusted||v.env.remoteName)return v.window.showWarningMessage('深度追踪仅支持受信任的本地工作区。')
+  command('deepTrace',()=>runModel('trace'))
+  async function runModel(mode:'lesson'|'adjust'|'trace'){
+    const teaching=mode!=='trace'
+    const actionName=teaching?'函数讲解':'深度追踪'
+    if(!v.workspace.isTrusted||v.env.remoteName)return v.window.showWarningMessage(actionName+'仅支持受信任的本地工作区。')
     if(!current||!result)return v.window.showInformationMessage('请先探索一个源码位置。')
     const url=endpoint();if(!url)return
     const model=v.workspace.getConfiguration('codeAtlas').get<string>('model','').trim()
@@ -201,7 +229,7 @@ export function activate(ctx:v.ExtensionContext){
     const sourceRows=result.rows
     const rows=visible(sourceRows,current.scene)
     const usage=sourceRows[0]
-    const intent=traceIntent(session.source,usage.offset)
+    const intent=session.intent
     const bindings=intent==='执行流程'?[]:rows.filter(r=>r.binding)
     // 有多条父级传参时先选分支；其余直接从当前选中位置开始，由 AI 自行取证。
     const choices=bindings.length?bindings:[usage]
@@ -214,6 +242,15 @@ export function activate(ctx:v.ExtensionContext){
     if(!pick||session!==current||id!==generation)return
     const root=v.workspace.getWorkspaceFolder(session.d)
     if(!root||root.uri.scheme!=='file')return v.window.showWarningMessage('请打开本地工程目录。')
+    const contextKey=JSON.stringify([key(root.uri),url.href,model])
+    let background=backgrounds.get(contextKey)??''
+    if(mode==='adjust'){
+      const input=await v.window.showInputBox({title:'调整讲解 · '+model,
+        prompt:'告诉我你熟悉什么、哪些还不懂。提交后发送给当前模型并重讲，本次会话同一工作区和模型沿用，留空重置。',
+        placeHolder:'例如：熟悉 Vue 2 和 JS，不懂 TS 泛型，请用普通 JS 对照解释',value:background})
+      if(input===undefined||current!==session||id!==generation)return
+      background=input.trim()
+    }
     let apiKey:string|undefined
     if(url.protocol==='https:'){
       apiKey=await ctx.secrets.get(secretName(url))??await setKey(url)
@@ -229,18 +266,29 @@ export function activate(ctx:v.ExtensionContext){
       const clean=apiKey?message.replaceAll(apiKey,'[已隐藏]'):message
       output.appendLine('['+new Date().toISOString()+'] #'+runId+' '+clean)
     }
-    log('开始 · '+url.host+' · '+model+' · '+intent+' · '+pick.row.text)
-    return v.window.withProgress({location:v.ProgressLocation.Notification,title:'Code Atlas · 深度追踪',cancellable:true},async(progress,token)=>{
+    log('开始 · '+url.host+' · '+model+' · '+(teaching?actionName:intent)+' · '+pick.row.text)
+    return v.window.withProgress({location:v.ProgressLocation.Notification,title:'Code Atlas · '+actionName,cancellable:true},async(progress,token)=>{
       const listener=token.onCancellationRequested(()=>controller.abort())
       try{
         const workspace=createWorkspaceTools({root,signal,log,progress,cache})
         if(!await workspace.allowed(v.Uri.parse(pick.row.uri)))throw Error('起点不在可读源码范围内')
         const originDoc=await doc(pick.row.uri)
+        if(id!==generation||job!==controller)return
+        if(pick.row===usage&&originDoc.getText()!==session.source)throw Error('源码已改变，请重新选择。')
+        if(teaching){
+          if(!session.lesson)throw Error('未选择函数')
+          if(mode==='adjust')backgrounds.set(contextKey,background)
+          const ask=chatModel(url,model,apiKey,log,generationParams(effort,maxTokens))
+          const answer=await teach(session.lesson.target,background,ask,signal)
+          if(job!==controller||id!==generation||signal.aborted)return
+          session.lesson.answer=answer
+          draw();return answer.steps.length
+        }
         const start=workspace.snippet(originDoc,pick.row.offset)
         const column=originDoc.positionAt(pick.row.offset).character
         const token=originDoc.getWordRangeAtPosition(originDoc.positionAt(pick.row.offset),/[$\w]+/g)
         const selected=pick.row===usage?session.prop:token?originDoc.getText(token):''
-        const focus=selected&&/^[$\w]+$/.test(selected)?{symbol:selected,intent,column:column+1}:undefined
+        const focus=selected&&(session.declaration!==undefined||/^[$\w]+$/.test(selected))?{symbol:selected,intent,column:column+1}:undefined
         let branch
         if(pick.row.binding){
           if(!await workspace.allowed(session.d))throw Error('使用位置不在可读源码范围内')
@@ -248,7 +296,15 @@ export function activate(ctx:v.ExtensionContext){
         }
         const extras:Evidence[]=[]
         const handlerRow=intent==='执行流程'?sourceRows.find(row=>row.text.startsWith('事件处理函数')):undefined
-        if(handlerRow){
+        if(session.declaration!==undefined){
+          const targets=session.declaration?[usage,...sourceRows.slice(1,2)]:sourceRows.slice(1,3)
+          for(const target of targets){
+            const uri=v.Uri.parse(target.uri)
+            if(!await workspace.allowed(uri))continue
+            const file=await doc(target.uri)
+            extras.push(target===usage||!session.declaration?workspace.definitionSnippet(file,target.offset):workspace.snippet(file,target.offset))
+          }
+        }else if(handlerRow){
           const handlerDoc=await doc(handlerRow.uri)
           const handlerLine=handlerDoc.positionAt(handlerRow.offset).line+1
           const evidence=workspace.rangeSnippet(handlerDoc,Math.max(1,handlerLine-1),Math.min(handlerDoc.lineCount,handlerLine+55))
@@ -311,10 +367,10 @@ export function activate(ctx:v.ExtensionContext){
       }catch(e){
         const reason=String(signal.aborted?signal.reason:e)
         log('结束 · '+reason)
-        if(job===controller&&!token.isCancellationRequested)void v.window.showWarningMessage('深度追踪未完成，本地结果已保留：'+reason,'查看追踪日志').then(action=>{if(action)output.show(true)})
+        if(job===controller&&!token.isCancellationRequested)void v.window.showWarningMessage(actionName+'未完成，已有结果已保留：'+reason,'查看追踪日志').then(action=>{if(action)output.show(true)})
       }finally{listener.dispose();if(job===controller)job=undefined}
     })
-  })
+  }
   function resultSources(){
     const uris=new Set<string>()
     if(current)uris.add(key(current.d))

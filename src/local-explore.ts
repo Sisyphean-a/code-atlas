@@ -2,7 +2,7 @@ import * as v from 'vscode'
 import path from 'node:path'
 import {traceIntent,handlerInfo,returnedHandler,bindings,requiredProps,type Finding} from './analysis'
 import {exportedFunction,localComputed,lookupResult,collectionRules,collectionSource,rules} from './value-rules'
-import {doc,key,locations} from './vscode-api'
+import {doc,key,locations,symbolPreview} from './vscode-api'
 
 async function importedBy(child:v.Uri,d:v.TextDocument,tag:number,imported:string){
   if(imported.startsWith('.')&&imported.endsWith('.vue'))return key(v.Uri.joinPath(d.uri,'..',imported))===key(child)
@@ -33,10 +33,26 @@ async function localDefinition(d:v.TextDocument,specifier:string|undefined,name:
   if(at!==undefined)return new v.Location(uri,file.positionAt(at))
 }
 
-export async function explore(d:v.TextDocument,prop:string,offset:number,alive:()=>boolean){
+export async function explore(d:v.TextDocument,prop:string,offset:number,alive:()=>boolean,tsDeclaration?:boolean){
   const rows:Finding[]=[{uri:key(d.uri),offset,text:prop,kind:'path'}]
   const warnings=new Set<string>()
   if(!v.workspace.isTrusted)warnings.add('受限模式：语言服务可能不可用，当前结果仅供核对。')
+  if(tsDeclaration!==undefined){
+    const root=v.workspace.getWorkspaceFolder(d.uri)
+    const label=tsDeclaration?'引用':'定义'
+    if(!root||root.uri.scheme!=='file')warnings.add('请打开本地工程目录。')
+    else try{
+      const hits=await symbolPreview(root.uri.fsPath,tsDeclaration?'references':'definition',d,offset,alive)
+      for(const hit of hits){
+        const uri=key(hit.file.uri)
+        if(uri===rows[0].uri&&hit.offset===offset)continue
+        const line=hit.file.lineAt(hit.file.positionAt(hit.offset)).text.trim()
+        rows.push({uri,offset:hit.offset,kind:'path',text:label+' · '+line})
+      }
+      if(rows.length===1)warnings.add('语言服务未返回其他工作区内的'+label+'位置。')
+    }catch(error){warnings.add('查询'+label+'失败：'+String(error))}
+    return {rows,warnings:[...warnings]}
+  }
   if(traceIntent(d.getText(),offset)==='执行流程'){
     let file=d
     let info:ReturnType<typeof returnedHandler>=handlerInfo(d.getText(),prop)

@@ -29,6 +29,15 @@ test('生成参数启用 JSON 输出并区分原生关闭和兼容接口等级',
   assert.deepEqual(generationParams('low',2048),{max_tokens:2048,reasoning_effort:'low',...format})
 })
 
+test('单行 TS 纯函数的返回值转换可以完成追踪，无需额外的请求或副作用',async()=>{
+  const entry={uri:'file:///demo/price.ts',path:'price.ts',offset:6,line:1,snippet:'1: const double = n => n * 2'}
+  const answer=await trace(entry,workspace(),async()=>JSON.stringify({
+    action:'finish',summary:'返回两倍值',steps:[{path:'price.ts',line:1,kind:'transform',text:'将输入乘二'}],gap:''
+  }),new AbortController().signal,undefined,{symbol:'double',intent:'函数逻辑',column:7})
+  assert.equal(answer.gap,'')
+  assert.equal(answer.steps[0]?.role,'transform')
+})
+
 test('成员表达式按完整路径定位，行内歧义不猜测',()=>{
   const line='a.open(); form.open()'
   assert.equal(symbolColumn(line,'form.open'),line.indexOf('form.open')+'form.'.length)

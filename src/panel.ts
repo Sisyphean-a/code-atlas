@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import type { Finding } from './analysis'
+import type { Lesson,LessonTarget } from './lesson'
 
 import {roleName,type TraceRole} from './agent'
 
@@ -20,7 +21,38 @@ function explanation(text:string){
   return escape(text.slice(0,boundary+1))+'<details class="more"><summary>详细说明</summary>'+escape(text.slice(boundary+1).trim())+'</details>'
 }
 
-export function renderPanel(title:string,notice:string,gap:string,sections:Section[],revision:number){
+export type LessonView={target:LessonTarget;answer?:Lesson;uri:string;file:string}
+
+// 仅识别行内代码和强调，模型原文不能生成 HTML 或链接。
+function inline(text:string){
+  return escape(text).replace(/`([^`\n]+)`|\*\*([^*\n]+)\*\*/g,
+    (_,code,strong)=>code?'<code>'+code+'</code>':'<strong>'+strong+'</strong>')
+}
+
+function lessonBody({target,answer,uri,file}:LessonView,targets:Finding[]){
+  const starts=[target.start]
+  for(const match of target.code.matchAll(/\r\n?|\n/g))starts.push(target.start+match.index+match[0].length)
+  function jump({line,text}:Lesson['steps'][number]){
+    const offset=starts[line-target.firstLine]
+    const id=targets.push({uri,offset,text,kind:'path'})-1
+    const label=escape(file)+':'+line
+    return '<button class="line" data-id="'+id+'" title="'+label+'" aria-label="跳转到 '+label+'">L'+line+'</button>'
+  }
+  const header='<header><span>AI 函数讲解</span><button id="adjust" title="告诉我你熟悉什么、哪里还不懂">调整讲解</button></header>'+
+    '<h1>'+escape(target.name)+'</h1>'
+  if(!answer)return header+'<div class="notice">仅分析当前函数。讲解需要模型，顶部望远镜可切换到深度追踪。</div>'+
+    jump({line:target.firstLine,text:target.name})
+  const steps=answer.steps.map((step,i)=>'<li><span class="number">'+(i+1)+'</span><div class="body">'+inline(step.text)+'</div>'+jump(step)+'</li>').join('')
+  function detail(title:string,point:Lesson['steps'][number]&{code?:string}){
+    const block=point.code?'<pre><code>'+escape(point.code)+'</code></pre>':''
+    return '<details><summary>'+inline(title)+'</summary><div class="answer"><div class="body">'+inline(point.text)+'</div>'+jump(point)+'</div>'+block+'</details>'
+  }
+  const questions=answer.concepts.map(p=>detail(p.question,p)).join('')
+  return header+'<div class="lead">'+inline(answer.summary)+'</div><h2>执行过程</h2><ol>'+steps+'</ol>'+
+    (questions?'<h2>语法与难点</h2>'+questions:'')+detail('举个例子',answer.example)
+}
+
+export function renderPanel(title:string,notice:string,gap:string,sections:Section[],revision:number,lesson?:LessonView){
   const nonce=randomBytes(16).toString('hex')
   const targets:Finding[]=[]
   const groups=sections.map(section=>{
@@ -38,16 +70,26 @@ export function renderPanel(title:string,notice:string,gap:string,sections:Secti
   const html='<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'+
     '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'nonce-'+nonce+'\'; script-src \'nonce-'+nonce+'\'; base-uri \'none\'; form-action \'none\'">'+
     '<style nonce="'+nonce+'">'+css+'</style></head><body>'+
-    (title?'<h1>'+escape(title)+'</h1>':'')+
+    (lesson?'<main class="lesson">'+lessonBody(lesson,targets)+'</main>':title?'<h1>'+escape(title)+'</h1>':'')+
     (sections[0]?.inferred?'<div class="lead"><small>AI 推断</small>'+escape(sections[0].conclusion||'')+'</div>':'')+
     groups+
     (gap?'<details class="gap" '+(sections[0]?.inferred?'':'open')+'><summary>尚未确认</summary><div>'+escape(gap)+'</div></details>':'')+
-    (notice?(sections[0]?.inferred?'<details class="notice"><summary>本地分析提示</summary>'+escape(notice)+'</details>':'<div class="notice" role="status">'+escape(notice)+'</div>'):'')+
-    '<script nonce="'+nonce+'">const api=acquireVsCodeApi();document.addEventListener("click",e=>{const button=e.target.closest("button[data-id]");if(button)api.postMessage({revision:'+revision+',id:Number(button.dataset.id)})})</script></body></html>'
+    (notice&&!lesson?(sections[0]?.inferred?'<details class="notice"><summary>本地分析提示</summary>'+escape(notice)+'</details>':'<div class="notice" role="status">'+escape(notice)+'</div>'):'')+
+    '<script nonce="'+nonce+'">const api=acquireVsCodeApi();document.addEventListener("click",e=>{if(e.target.id==="adjust")api.postMessage({revision:'+revision+',adjust:true});const button=e.target.closest("button[data-id]");if(button)api.postMessage({revision:'+revision+',id:Number(button.dataset.id)})})</script></body></html>'
   return {html,targets}
 }
 
 const css=[
+  '.lesson{line-height:1.7;user-select:text}.lesson header,.lesson .answer{display:flex;align-items:baseline;justify-content:space-between;gap:8px}',
+  '.lesson header{margin-top:8px;font-size:.92em;color:var(--vscode-descriptionForeground)}#adjust{margin:0;font:inherit}',
+  '.lesson h1{margin:4px 0;font:600 1.12em/1.5 var(--vscode-editor-font-family,monospace)}.lesson h2{font-size:1em;margin:16px 0 5px}',
+  '.lesson .lead,.lesson .body{white-space:pre-wrap}.lesson li{align-items:baseline;border:0;padding:4px 0;gap:6px}',
+  '.lesson .number{font-size:.92em;text-align:left}.lesson .line{flex:none;font-size:.85em;margin:0;padding:2px;color:var(--vscode-descriptionForeground)}',
+  '.lesson .line:hover,.lesson .line:focus-visible{color:var(--vscode-textLink-foreground,#2979bc)}',
+  '.lesson details{border-top:1px solid var(--vscode-sideBarSectionHeader-border,rgba(128,128,128,.22))}.lesson summary{font-weight:500;padding:9px 0}',
+  '.lesson .answer{margin:0 0 10px 1em}.lesson summary::marker{color:var(--vscode-descriptionForeground)}',
+  '.lesson code{font-size:.95em}.lesson :not(pre)>code{padding:1px 3px;border-radius:3px;background:var(--vscode-textCodeBlock-background,rgba(128,128,128,.14));color:var(--vscode-textPreformat-foreground,inherit)}',
+  '.lesson pre{margin:6px 0 14px;padding:9px 10px;white-space:pre-wrap;line-height:1.55;background:var(--vscode-textCodeBlock-background,rgba(128,128,128,.12));border-radius:4px}',
   '.lead{margin:4px 0 14px;line-height:1.65;user-select:text}.lead small{display:block;color:var(--vscode-descriptionForeground);font-size:.9em;margin-bottom:3px}',
   '.flow li{position:relative;border:0;padding:4px 0 12px}.flow .number{width:2.6em;flex:none;font-size:.9em;line-height:1.75;color:var(--vscode-descriptionForeground)}',
   '.flow li:not(:last-child)::after{content:"↓";position:absolute;left:0;width:2.34em;text-align:center;top:1.9em;color:var(--vscode-descriptionForeground)}',

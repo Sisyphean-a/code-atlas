@@ -1,7 +1,7 @@
 {
   "name": "code-atlas",
   "displayName": "Code Atlas",
-  "description": "在 Vue 模板中追踪文案来源与场景分支",
+  "description": "从 Vue 模板或 TypeScript 符号追踪执行逻辑与数据流",
   "publisher": "code-atlas-local",
   "version": "0.5.3",
   "private": true,
@@ -13,7 +13,8 @@
   ],
   "main": "./dist/extension.cjs",
   "activationEvents": [
-    "onLanguage:vue"
+    "onLanguage:vue",
+    "onLanguage:typescript"
   ],
   "contributes": {
     "configuration": {
@@ -55,7 +56,7 @@
       { "command": "codeAtlas.deepTrace", "category": "Code Atlas", "title": "深度追踪", "icon": "$(telescope)" },
       {
         "command": "codeAtlas.explore",
-        "title": "探索文案来源",
+        "title": "探索源码",
         "category": "Code Atlas",
         "icon": "$(search)"
       },
@@ -105,7 +106,7 @@
       "editor/context": [
         {
           "command": "codeAtlas.explore",
-          "when": "editorLangId == vue",
+          "when": "editorLangId == vue || editorLangId == typescript",
           "group": "navigation@6"
         }
       ],
@@ -142,7 +143,7 @@
       {
         "command": "codeAtlas.explore",
         "key": "alt+enter",
-        "when": "editorTextFocus && editorLangId == vue"
+        "when": "editorTextFocus && (editorLangId == vue || editorLangId == typescript)"
       }
     ]
   },
