@@ -2,18 +2,20 @@ import * as v from 'vscode'
 import path from 'node:path'
 import {renderPanel,type Section,type LessonView} from './panel'
 import {chatEndpoint,chatModel,generationParams} from './model'
-import {trace,type Evidence,type TraceRole} from './agent'
+import {inScope,trace,type Evidence,type TraceRole} from './agent'
 import {typescriptTarget,traceIntent,interpolation,groupFindings,visible,type Finding,type Anchor} from './analysis'
 import {explore} from './local-explore'
 import {selectFunction,teach,type LessonTarget,type Lesson} from './lesson'
 import {createWorkspaceTools} from './workspace-tools'
 import {WorkspaceCache} from './workspace-cache'
 import {WorkspaceRelationIndex} from './workspace-index'
+import {vueSource,type VueSource} from './vue-source'
+import {vueEventAt,type IndexLookup,type IndexMatch} from './project-index'
 import {doc,key} from './vscode-api'
 
 const ns='codeAtlas.'
 
-type Entry={d:v.Uri;prop:string;offset:number;source:string;intent:string;declaration?:boolean;lesson?:{target:LessonTarget;answer?:Lesson};scene?:string;focus?:Anchor}
+type Entry={d:v.Uri;prop:string;offset:number;source:string;intent:string;event?:IndexLookup['event'];declaration?:boolean;lesson?:{target:LessonTarget;answer?:Lesson};scene?:string;focus?:Anchor}
 
 export function activate(ctx:v.ExtensionContext){
   const sub=ctx.subscriptions
@@ -24,7 +26,7 @@ export function activate(ctx:v.ExtensionContext){
   const cache=new WorkspaceCache()
   const relationIndex=new WorkspaceRelationIndex()
   sub.push(relationIndex)
-  let current:Entry|undefined,result:Awaited<ReturnType<typeof explore>>,generation=0
+  let current:Entry|undefined,result:{rows:Finding[];warnings:string[];eventMatches?:IndexMatch[]}|undefined,generation=0
   const past:Entry[]=[],future:Entry[]=[],history:Entry[]=[]
   let origin:Entry|undefined
   let job:AbortController|undefined
@@ -71,6 +73,7 @@ export function activate(ctx:v.ExtensionContext){
       const keySteps=entries.filter(e=>e.role!=='pass')
       sections.push({title:current.intent,expanded:true,inferred:true,conclusion,entries:keySteps.length?keySteps:entries})
       if(keySteps.length&&keySteps.length<entries.length)sections.push({title:'完整传递路径',expanded:false,inferred:true,entries})
+      if(current.event)append('本地事件位置',result.rows.slice(1))
       const warnings=result.warnings.filter(w=>w!=='已找到传值关系，尚未解析出固定文案。')
       display(current.prop+(scene?' · '+scene:''),warnings.join('\n'),sections,gap)
       return
@@ -94,7 +97,7 @@ export function activate(ctx:v.ExtensionContext){
       if(rows.length)sections.push({title,expanded,entries:rows.map(r=>sourceItem(r,r.value??r.text))})
     }
     append('场景待确认',groups.other,!inferred.length&&!groups.scenes.size)
-    if(!inferred.length||groups.path.length>1)append(current.declaration!==undefined?'符号位置预览':current.intent==='执行流程'?'事件与调用位置':'传递路径与赋值位置',groups.path,!inferred.length&&!groups.scenes.size&&!groups.other.length)
+    if(!inferred.length||groups.path.length>1)append(current.event?current.intent+' · 位置预览':current.declaration!==undefined?'符号位置预览':current.intent==='执行流程'?'事件与调用位置':'传递路径与赋值位置',groups.path,!inferred.length&&!groups.scenes.size&&!groups.other.length)
     append('判断依据',groups.checks)
     const warnings=result.warnings.filter(w=>!((gap||inferred.length)&&w==='已找到传值关系，尚未解析出固定文案。'))
     display(current.prop+(scene?' · '+scene:''),warnings.join('\n'),sections,gap)
@@ -105,7 +108,23 @@ export function activate(ctx:v.ExtensionContext){
     const at=file.positionAt(anchor.offset)
     await v.window.showTextDocument(file,{selection:file.getWordRangeAtPosition(at)??new v.Range(at,at),preview:true})
   }
-  async function run(e:Entry){
+  async function eventLocations(d:v.TextDocument,e:Entry,id:number){
+    const rows:Finding[]=[{uri:key(d.uri),offset:e.offset,text:e.prop,kind:'path'}]
+    const root=v.workspace.getWorkspaceFolder(d.uri)
+    if(!root||root.uri.scheme!=='file')return {rows,warnings:['请打开本地工程目录。']}
+    if(!await inScope(root.uri.fsPath,d.uri.fsPath))return {rows,warnings:['起点不在可读源码范围内。']}
+    const matches=await relationIndex.lookup(root,d.uri,d.positionAt(e.offset).line+1,e.prop,e.event)
+    for(const hit of matches){
+      if(id!==generation)return
+      const uri=v.Uri.joinPath(root.uri,hit.path)
+      if(!await inScope(root.uri.fsPath,uri.fsPath))continue
+      const file=await v.workspace.openTextDocument(uri)
+      const offset=file.offsetAt(new v.Position(hit.line-1,hit.column))
+      rows.push({uri:key(uri),offset,text:hit.label,kind:'path'})
+    }
+    return {rows,eventMatches:matches,warnings:rows.length>1?[]:['未找到同包内可静态确认的直接父子组件事件关系。']}
+  }
+  async function run(e:Entry,vue?:VueSource){
     stopTrace()
     const id=++generation
     current=e;result=undefined;display(e.prop,'正在分析…')
@@ -116,15 +135,16 @@ export function activate(ctx:v.ExtensionContext){
       if(d.getText()!==e.source){display(e.prop,'起点已改变，请重新选择源码位置。');return}
       const next=e.lesson
         ?{rows:[{uri:key(d.uri),offset:e.offset,text:e.prop,kind:'path' as const}],warnings:[]}
-        :await explore(d,e.prop,e.offset,()=>id===generation,e.declaration)
+        :e.event?await eventLocations(d,e,id)
+        :await explore(d,e,()=>id===generation,relationIndex,vue)
       if(!next||id!==generation)return
       result=next;origin=e;draw()
       return next.rows
     }catch(error){if(id===generation)display(e.prop,'无法完成查询：'+String(error))}
   }
   function remember(e:Entry){if(current)past.push(current);future.length=0;history.push(e);current=e}
-  async function exploreAndTrace(e:Entry){
-    const rows=await run(e)
+  async function exploreAndTrace(e:Entry,vue?:VueSource){
+    const rows=await run(e,vue)
     if(!rows)return
     if(e.lesson)await runModel('lesson')
     else await v.commands.executeCommand(ns+'deepTrace')
@@ -138,8 +158,17 @@ export function activate(ctx:v.ExtensionContext){
     const source=d.getText()
     const selection=editor.selection
     const p=pos??selection.active
+    const vue=d.languageId==='vue'?vueSource(source):undefined
+    if(vue){
+      const target=vueEventAt(source,d.offsetAt(pos??selection.start),d.offsetAt(pos??selection.end),vue)
+      if(target){
+        const intent=target.event.kind==='listener'?'事件来源':'事件去向'
+        const e={d:d.uri,source,intent,...target}
+        remember(e);return exploreAndTrace(e)
+      }
+    }
     if(!pos&&!selection.isEmpty&&!/^[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*$/u.test(d.getText(selection))){
-      const target=selectFunction(source,d.offsetAt(selection.start),d.offsetAt(selection.end),d.languageId==='vue')
+      const target=selectFunction(source,d.offsetAt(selection.start),d.offsetAt(selection.end),vue)
       if(!target)return v.window.showWarningMessage('请在同一个函数内选中代码，或选中完整函数。')
       const e={d:d.uri,source,prop:target.name,offset:target.offset,intent:'函数逻辑',lesson:{target}}
       remember(e);return exploreAndTrace(e)
@@ -155,8 +184,8 @@ export function activate(ctx:v.ExtensionContext){
       ? selection : d.getWordRangeAtPosition(col===undefined?p:p.with(p.line,col),/[A-Za-z_$][\w$]*/g)
     if(!range)return v.window.showWarningMessage('请把光标放在 {{ 文案变量 }} 内，或选中变量名后重试。')
     const offset=d.offsetAt(range.start)
-    const e={d:d.uri,prop:d.getText(range),offset,source,intent:traceIntent(source,offset)}
-    remember(e);return exploreAndTrace(e)
+    const e={d:d.uri,prop:d.getText(range),offset,source,intent:traceIntent(source,offset,vue)}
+    remember(e);return exploreAndTrace(e,vue)
   })
   command('jump',async (row:Finding,id:number)=>{
     if(!current||!result||id!==generation)return
@@ -226,7 +255,7 @@ export function activate(ctx:v.ExtensionContext){
     const maxTokens=config.get<number>('maxTokens',4096)
     if(!model)return v.commands.executeCommand('workbench.action.openSettings','@ext:code-atlas-local.code-atlas')
     const session=current,id=generation
-    const sourceRows=result.rows
+    const {rows:sourceRows,eventMatches}=result
     const rows=visible(sourceRows,current.scene)
     const usage=sourceRows[0]
     const intent=session.intent
@@ -288,7 +317,7 @@ export function activate(ctx:v.ExtensionContext){
         const column=originDoc.positionAt(pick.row.offset).character
         const token=originDoc.getWordRangeAtPosition(originDoc.positionAt(pick.row.offset),/[$\w]+/g)
         const selected=pick.row===usage?session.prop:token?originDoc.getText(token):''
-        const focus=selected&&(session.declaration!==undefined||/^[$\w]+$/.test(selected))?{symbol:selected,intent,column:column+1}:undefined
+        const focus=selected&&(session.event||session.declaration!==undefined||/^[$\w]+$/.test(selected))?{symbol:selected,intent,column:column+1}:undefined
         let branch
         if(pick.row.binding){
           if(!await workspace.allowed(session.d))throw Error('使用位置不在可读源码范围内')
@@ -310,7 +339,7 @@ export function activate(ctx:v.ExtensionContext){
           const evidence=workspace.rangeSnippet(handlerDoc,Math.max(1,handlerLine-1),Math.min(handlerDoc.lineCount,handlerLine+55))
           extras.push(evidence)
           log('预取事件处理函数 '+(evidence.path??'')+':'+handlerLine)
-        }else if(focus&&start.path){
+        }else if(!session.event&&focus&&start.path){
           try{
             const found=await workspace.tools.definition({path:start.path,line:start.line,symbol:focus.symbol})
             extras.push(...found.slice(0,2))
@@ -321,7 +350,7 @@ export function activate(ctx:v.ExtensionContext){
         }
         const indexed:Evidence[]=[]
         try{
-          const matches=await relationIndex.lookup(root,v.Uri.parse(pick.row.uri),start.line,focus?.symbol??pick.row.text)
+          const matches=eventMatches??await relationIndex.lookup(root,v.Uri.parse(pick.row.uri),start.line,focus?.symbol??pick.row.text,session.event)
           const seenLines=new Set<string>()
           for(const match of matches){
             if(match.path===start.path&&match.line===start.line)continue
@@ -389,7 +418,7 @@ export function activate(ctx:v.ExtensionContext){
     if(uri){
       if(/\.md$/i.test(uri.path))cache.clear('docs')
       else if(/\.(?:tsx?|jsx?|vue|json)$/i.test(uri.path))cache.clear('lookups')
-      if(/\.(?:tsx?|jsx?|vue)$/i.test(uri.path))void relationIndex.onFileChanged(uri,operation==='delete')
+      if(/\.(?:tsx?|jsx?|vue)$/i.test(uri.path)||(operation!=='change'&&path.basename(uri.path)==='package.json'))void relationIndex.onFileChanged(uri,operation==='delete')
     }else{
       cache.clear('docs');cache.clear('lookups')
     }

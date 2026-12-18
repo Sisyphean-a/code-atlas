@@ -1,5 +1,6 @@
 import ts from 'typescript'
-import { parse, NodeTypes } from '@vue/compiler-dom'
+import { NodeTypes } from '@vue/compiler-dom'
+import {vueSource} from './vue-source'
 
 export type Anchor = { uri: string; offset: number }
 
@@ -36,8 +37,8 @@ export function typescriptTarget(source:string,start:number,end=start){
   return {prop:id.getText(file),offset:id.getStart(file),intent,declaration}
 }
 
-export function traceIntent(source:string,offset:number){
-  const root=parse(source,{parseMode:'sfc',onError:()=>{}})
+export function traceIntent(source:string,offset:number,vue=vueSource(source)){
+  const root=vue.tree
   function visit(nodes:typeof root.children):string|undefined{
     for(const node of nodes){
       if(node.type!==NodeTypes.ELEMENT||offset<node.loc.start.offset||offset>=node.loc.end.offset)continue
@@ -57,11 +58,10 @@ export function traceIntent(source:string,offset:number){
 }
 
 // 只沿实际解构调用和直接返回的字段寻找实现，不跨模块猜同名函数。
-export function handlerInfo(code:string,field:string,vue=true){
-  const script=!vue?undefined:parse(code,{parseMode:'sfc',onError:()=>{}}).children.find(n=>n.type===NodeTypes.ELEMENT&&n.tag==='script'&&n.props.some(p=>p.name==='setup'))
-  const body=script?.type===NodeTypes.ELEMENT?script.children[0]?.loc:undefined
-  const base=body?.start.offset??0
-  const file=ts.createSourceFile('source.ts',body?.source??code,ts.ScriptTarget.Latest,true)
+export function handlerInfo(code:string,field:string,vue:ReturnType<typeof vueSource>|false=vueSource(code)){
+  const setup=vue?vue.setup:undefined
+  const base=setup?.base??0
+  const file=setup?.file??syntax(code)
   const nodes=(block:ts.SourceFile|ts.Block)=>block.statements.flatMap((st):ts.Node[]=>ts.isVariableStatement(st)?[...st.declarationList.declarations]:[st])
   const top=nodes(file)
   function find(list:ts.Node[],name:string){
@@ -154,17 +154,16 @@ export type Binding = { imported: string; tag: number; field: string; offset: nu
 const camel = (s: string) => s.replace(/-([a-z])/g, (_, c) => c.toUpperCase())
 
 // 只取已静态导入的组件。标签位置用来向语言服务核实实际定义。
-export function bindings(source: string, prop: string): Binding[] {
-  const tree = parse(source, {parseMode:'sfc'})
+export function bindings(source:string,prop:string,vue=vueSource(source)):Binding[]{
+  vue.check()
+  const tree=vue.tree
   const imports = new Map<string, string>()
   const found: Binding[] = []
   for (const block of tree.children) {
     if (block.type !== NodeTypes.ELEMENT || block.tag !== 'script') continue
-    for (const c of block.children) if (c.type === NodeTypes.TEXT) {
-      for (const stmt of syntax(c.content).statements) {
-        if (ts.isImportDeclaration(stmt) && stmt.importClause?.name && ts.isStringLiteral(stmt.moduleSpecifier)) {
-          imports.set(stmt.importClause.name.text,stmt.moduleSpecifier.text)
-        }
+    for(const stmt of vue.script(block)?.statements??[]){
+      if(ts.isImportDeclaration(stmt)&&stmt.importClause?.name&&ts.isStringLiteral(stmt.moduleSpecifier)){
+        imports.set(stmt.importClause.name.text,stmt.moduleSpecifier.text)
       }
     }
   }
@@ -193,8 +192,9 @@ export function bindings(source: string, prop: string): Binding[] {
   return found
 }
 
-export function requiredProps(source:string, offset:number):string[]{
-  const tree=parse(source,{parseMode:'sfc'})
+export function requiredProps(source:string,offset:number,vue=vueSource(source)):string[]{
+  vue.check()
+  const tree=vue.tree
   const names:string[]=[]
   function walk(children:typeof tree.children){
     for(const n of children){

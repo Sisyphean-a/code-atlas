@@ -1,6 +1,7 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {ProjectRelationIndex,packageRootForPath} from '../src/project-index'
+import path from 'node:path'
+import {ProjectRelationIndex,packageRootForPath,vueEventAt} from '../src/project-index'
 
 const parent=(value:string,specifier='@/components/Child.vue')=>[
   '<script setup lang="ts">',
@@ -15,12 +16,13 @@ const parent=(value:string,specifier='@/components/Child.vue')=>[
 const child=[
   '<script setup lang="ts">',
   'const props = defineProps<{ amount: string }>()',
-  'const displayAmountText = computed(() => props.amount)',
+  "import {data} from '../services/map'",
+  'const displayAmountText = computed(() => props.amount || data.amountText)',
   '</script>',
   '<template>{{ displayAmountText }}</template>'
 ].join('\n')
 const mapping=[
-  'const data = {',
+  'export const data = {',
   '  amountText: formatAmount(),',
   '}',
   "post('/inpage/home', data)"
@@ -36,6 +38,58 @@ function setup(){
   index.updateFile('ec-18','ec-18/src/services/map.ts',mapping)
   return index
 }
+
+test('从 emit 精确定位第三个监听，反向按同一行的组件实例区分触发与声明',()=>{
+  const index=new ProjectRelationIndex()
+  const form=`<script setup lang="ts">
+const send=defineEmits<{submit:[id:number];(e:'changeName'):void}>()
+function handleConfirm(){send('submit', 1)}
+</script>`
+  const view=`<script setup>
+import OrderForm from '@ui/OrderForm.vue'
+import Other from './Other.vue'
+</script>
+<template><Other @submit="wrong"/><order-form @cancel="close" @change="update" @submit="saveOrder" v-on:change-name="rename" /></template>`
+  const workspace=process.cwd()
+  index.setMappings('app',{workspace,base:path.resolve('app'),hasBaseUrl:false,paths:new Map([['@ui/*',['missing/*','components/*']]])})
+  const formPath='app/components/OrderForm.vue',viewPath='app/View.vue'
+  index.updateFile('app',formPath,form)
+  index.updateFile('app','app/Other.vue',`<script setup>defineEmits(['submit'])</script>`)
+  index.updateFile('app',viewPath,view)
+  function query(file:string,source:string,start:number){
+    const target=vueEventAt(source,start)!
+    return index.lookup('app',{path:file,line:source.slice(0,target.offset).split('\n').length,symbol:target.prop,event:target.event})
+  }
+  for(const start of [form.indexOf('submit'),form.lastIndexOf('submit'),form.lastIndexOf('send')]){
+    const hits=query(formPath,form,start)
+    assert.deepEqual(hits.map(h=>h.path),[viewPath])
+    assert.equal(view.split('\n')[hits[0].line-1].slice(hits[0].column,hits[0].column+6),'submit')
+    assert.match(hits[0].label,/saveOrder/)
+  }
+  assert.deepEqual(query(viewPath,view,view.lastIndexOf('submit')).map(h=>[h.path,h.line]),[[formPath,3],[formPath,2]])
+  assert.deepEqual(query(viewPath,view,view.indexOf('submit')).map(h=>h.path),['app/Other.vue'])
+  assert.deepEqual(query(viewPath,view,view.indexOf('change-name')).map(h=>h.line),[2])
+  assert.match(index.lookup('app',{path:formPath,line:3,symbol:'handleConfirm'})[0].label,/saveOrder/)
+  index.updateFile('app',viewPath,view.replace('@submit="saveOrder"',''))
+  assert.deepEqual(query(formPath,form,form.lastIndexOf('submit')),[])
+})
+
+test('动态、遮蔽和非宏调用不建事件关系，路径别名不能跨包或误回退到默认 @/',()=>{
+  const form=`<script setup>
+const emit=defineEmits(['submit'])
+function local(emit){emit('local')}
+for(const emit of list)emit('loop')
+emit(name)
+</script>`
+  for(const name of ['local\'','loop\'','emit(name)'])assert.equal(vueEventAt(form,form.indexOf(name)),undefined)
+  const fake=`<script setup>import {defineEmits} from './fake';const send=defineEmits(['submit']);send('submit')</script>`
+  assert.equal(vueEventAt(fake,fake.lastIndexOf('submit')),undefined)
+  const index=setup(),workspace=process.cwd()
+  index.updateFile('ec-20','ec-20/src/components/Child.vue',form)
+  index.setMappings('ec-20',{workspace,base:workspace,hasBaseUrl:false,paths:new Map([['@/*',['ec-18/src/*']]])})
+  const target=vueEventAt(form,form.indexOf('submit'))!
+  assert.deepEqual(index.lookup('ec-20',{path:'ec-20/src/components/Child.vue',line:2,symbol:target.prop,event:target.event}),[])
+})
 
 test('关系索引提取组件 props、事件、属性赋值和接口且跨包严格隔离',()=>{
   const index=setup()
@@ -64,6 +118,68 @@ test('关系索引提取组件 props、事件、属性赋值和接口且跨包�
   assert.ok(otherPackage.every(match=>match.path.startsWith('ec-18/')))
 })
 
+test('重命名导入只关联原导出，反查不把本地别名当成另一个导出',()=>{
+  const index=new ProjectRelationIndex()
+  index.updateFile('','order.ts','export function saveOrder() {}\nexport function submit() {}')
+  index.updateFile('','view.ts',"import {submit as saveOrder} from './order'\nsaveOrder()")
+  const hits=index.lookup('',{path:'view.ts',symbol:'saveOrder'})
+  assert.deepEqual(hits.filter(h=>h.path==='order.ts').map(h=>h.line),[2])
+  const consumers=(symbol:string)=>index.lookup('',{path:'order.ts',symbol}).filter(h=>h.relation==='import')
+  assert.deepEqual(consumers('submit').map(h=>h.path),['view.ts'])
+  assert.deepEqual(consumers('saveOrder'),[])
+  index.updateFile('','order.ts','function saveOrder() {}\nconst send=()=>{}\nexport {send as submit, saveOrder as default}')
+  assert.deepEqual(index.lookup('',{path:'view.ts',symbol:'saveOrder'}).filter(h=>h.path==='order.ts').map(h=>h.line),[2])
+  assert.deepEqual(consumers('send').map(h=>h.path),['view.ts'])
+  assert.deepEqual(consumers('saveOrder'),[])
+})
+
+test('无依赖的同名属性不推给模型，反向导入优先于依赖文件的属性',()=>{
+  const index=new ProjectRelationIndex()
+  index.updateFile('','order.ts',"import {data} from './map'\nexport const id=data.id")
+  index.updateFile('','map.ts','export const data={id:1}')
+  for(let i=0;i<12;i++)index.updateFile('',`noise${i}.ts`,'const row={id:0}')
+  index.updateFile('','view.ts',"import {id} from './order'")
+  const query={path:'order.ts',symbol:'id'}
+  assert.deepEqual(index.lookup('',query).map(h=>h.path),['order.ts','view.ts','map.ts'])
+  assert.ok(index.lookup('',{...query,limit:2}).some(h=>h.path==='view.ts'))
+})
+
+test('第四个短横线属性双向命中，不受默认展示数量影响',()=>{
+  const index=new ProjectRelationIndex(),childPath='app/Child.vue'
+  index.updateFile('app',childPath,'<script setup>defineProps<{orderId:number}>()</script>')
+  index.updateFile('app','app/View.vue',`<script setup>import Child from './Child.vue'</script>
+<template><Child :a="a" :b="b" :c="c" :order-id="row.id"/></template>`)
+  const hits=index.lookup('app',{path:childPath,symbol:'orderId',limit:1})
+  assert.match(hits[0].label,/order-id.*row.id/)
+  assert.ok(index.lookup('app',{path:'app/View.vue',symbol:'order-id'}).some(h=>h.path===childPath&&h.relation==='propDecl'))
+})
+
+test('父文件候选不限条数，按静态绑定去重并保留待核实的导入',()=>{
+  const index=new ProjectRelationIndex(),childPath='app/Child.vue'
+  index.updateFile('app',childPath,'<script setup>defineProps<{orderId:number}>()</script>')
+  index.updateFile('app','app/Other.vue','<template/>')
+  const view=(name:string,tag:string,spec='./Child.vue')=>`<script setup>import ${name} from '${spec}'</script>
+<template><${tag} :a="a" :b="b" :c="c" :order-id="row.id"/><${tag} :orderId="next"/></template>`
+  const paths=Array.from({length:10},(_,i)=>`app/View${i}.vue`)
+  for(const p of paths)index.updateFile('app',p,view('Child','Child'))
+  index.updateFile('app','app/unknown.vue',view('orderItem','order-item','#ui/Child'))
+  index.updateFile('app','app/lower.vue',view('child','child'))
+  index.updateFile('app','app/wrong.vue',view('Child','Child','./Other.vue'))
+  index.updateFile('app','app/missing.vue',view('Child','Other','#ui/Child'))
+  index.updateFile('other','other/View.vue',view('Child','Child','#ui/Child'))
+  index.updateFile('app','app/complex.vue',view('child','child').replace('row.id','row.id + 1').replace('"next"','"fn()"'))
+  const parents=()=>index.parentFiles('app',childPath,'order-id').sort()
+  assert.deepEqual(parents(),[...paths,'app/lower.vue','app/unknown.vue'].sort())
+  assert.ok(!index.lookup('app',{path:childPath,symbol:'orderId',limit:100}).some(h=>h.path==='app/unknown.vue'))
+  index.setMappings('app',{workspace:process.cwd(),base:path.resolve('app'),hasBaseUrl:false,paths:new Map([['#ui/Child',['Other.vue']]])})
+  assert.deepEqual(index.parentFiles('app',childPath,'orderId').sort(),[...paths,'app/lower.vue'].sort())
+  index.updateFile('app','app/unknown.vue',view('Child','Child').replace('order-id','other').replace('orderId','other'))
+  index.removeFile('app','app/lower.vue')
+  assert.deepEqual(parents(),paths)
+  index.clear('app')
+  assert.deepEqual(parents(),[])
+})
+
 test('包根匹配选择最长路径前缀',()=>{
   assert.equal(packageRootForPath(['','ec-20','ec-20/sub'],'ec-20/sub/src/a.ts'),'ec-20/sub')
   assert.equal(packageRootForPath(['','ec-20','ec-18'],'ec-18/src/a.ts'),'ec-18')
@@ -81,7 +197,7 @@ test('跨包相对导入不会建立组件关系',()=>{
 
 test('增量更新和删除只影响对应包的文件关系',()=>{
   const index=setup()
-  index.updateFile('ec-20','ec-20/src/services/map.ts','const data = {\n  otherField: 1,\n}')
+  index.updateFile('ec-20','ec-20/src/services/map.ts','export const data = {\n  otherField: 1,\n}')
   assert.ok(!index.lookup('ec-20',{path:'ec-20/src/components/Child.vue',line:3,symbol:'amountText'}).some(match=>match.path==='ec-20/src/services/map.ts'))
   assert.ok(index.lookup('ec-20',{path:'ec-20/src/components/Child.vue',line:3,symbol:'otherField'}).some(match=>match.path==='ec-20/src/services/map.ts'&&match.line===2))
   assert.ok(index.lookup('ec-18',{path:'ec-18/src/components/Child.vue',line:3,symbol:'amountText'}).some(match=>match.path==='ec-18/src/services/map.ts'))

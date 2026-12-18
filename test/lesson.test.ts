@@ -35,6 +35,42 @@ test('整段方法和内部回调分别定位到最小完整函数，不跨相�
   assert.equal(selectFunction('const x = 1',0,11),undefined)
 })
 
+test('讲解仅附带同文件直接依赖和模板绑定，不带辅助函数体、注释、相邻属性和被遮蔽的值',async()=>{
+  const source=`<template><button @click="save(row)" :title="privateTitle"/></template>
+<script setup lang="ts">
+interface Order { /* privateNote */ total: number }
+const row = 99876
+const rate = ref<number>(43210)
+function round(value:number) { privateLog(); return Math.round(value) }
+function save(row:Order) { return round(row.total * rate.value) }
+</script>`
+  const start=source.indexOf('return round')
+  const target=selectFunction(source,start,start+12,true)!
+  await teach(target,'',async messages=>{
+    const {sameFileHints,code}=JSON.parse(messages[1].content)
+    assert.equal(sameFileHints.length,4)
+    assert.match(sameFileHints.join('\n'),/interface Order[\s\S]*total: number/)
+    assert.ok(sameFileHints.some((item:string)=>item.includes('round(value: number)')))
+    assert.ok(sameFileHints.some((item:string)=>item.includes('rate = ref<number>')))
+    assert.ok(sameFileHints.some((item:string)=>item.includes('@click="save(…)"')))
+    assert.doesNotMatch(JSON.stringify(messages),/private|99876|43210|Math.round/)
+    assert.equal(code,'7: function save(row:Order) { return round(row.total * rate.value) }')
+    return JSON.stringify({summary:'计算',steps:[{line:7,text:'计算'}],concepts:[],example:{line:7,code:'save(row)',text:'示例'}})
+  },signal)
+})
+
+test('选区依赖优先，超长类型整体跳过，参考最多四条且不超过 1000 字符',()=>{
+  const source=`type Huge = {${'veryLongName: number;'.repeat(80)}}
+const a=1,b=2,c=3,d=4,e=5
+function f(input:Huge){return a+b+c+d+e}`
+  const start=source.lastIndexOf('d+e')
+  const {hints}=selectFunction(source,start,start+3)!
+  assert.deepEqual(hints.slice(0,2),['d = 4','e = 5'])
+  assert.equal(hints.length,4)
+  assert.ok(JSON.stringify(hints).length<=1000)
+  assert.doesNotMatch(hints.join(''),/Huge/)
+})
+
 test('讲解拒绝越界跳转和工具请求，不扩展为项目搜索',async()=>{
   const source='const price = () => 1'
   const target=selectFunction(source,0,source.length)!

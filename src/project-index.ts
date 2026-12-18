@@ -1,6 +1,9 @@
 import path from 'node:path'
 import ts from 'typescript'
-import { parse, NodeTypes } from '@vue/compiler-dom'
+import {NodeTypes,type ElementNode,type RootNode,type DirectiveNode} from '@vue/compiler-dom'
+import {vueSource} from './vue-source'
+import {collectEmits,type EmitSite} from './vue-events'
+import {mappedPaths,type PathMappings} from './path-mappings'
 
 export type IndexMatch = {
   path:string
@@ -10,14 +13,14 @@ export type IndexMatch = {
   label:string
   score:number
 }
-export type IndexLookup = { path:string; line?:number; symbol?:string; limit?:number }
+export type IndexLookup = { path:string; line?:number; symbol?:string; limit?:number; event?:{kind:'listener'|'emit'|'emitDecl';column:number} }
 
 type PropUse = { name:string; expression:string; line:number; column:number }
 type EventUse = { name:string; expression:string; line:number; column:number }
 type TemplateUsage = { tag:string; line:number; column:number; props:PropUse[]; events:EventUse[] }
 type RawImport = { specifier:string; defaultLocal?:string; named:{local:string;imported:string}[]; line:number; column:number }
 type ResolvedImport = RawImport & { targetPath?:string }
-type SymbolDef = { name:string; line:number; column:number; kind:string; exported:boolean }
+type SymbolDef = { name:string; line:number; column:number; exports?:string[] }
 type PropDecl = { name:string; line:number; column:number }
 type PropertyDef = { name:string; line:number; column:number }
 type ApiEndpoint = { endpoint:string; callee:string; line:number; column:number }
@@ -25,6 +28,8 @@ type ParsedFile = {
   path:string
   imports:RawImport[]
   templateUsages:TemplateUsage[]
+  parentBindings:Map<string,Set<RawImport>>
+  emits:(EmitSite & {line:number;column:number})[]
   props:PropDecl[]
   symbols:SymbolDef[]
   properties:PropertyDef[]
@@ -56,16 +61,18 @@ function withinPackage(packageRoot:string,filePath:string){
   if(packageRoot==='')return true
   return filePath===packageRoot||filePath.startsWith(packageRoot+'/')
 }
-function resolveSpecifier(packageRoot:string,fromPath:string,specifier:string,fileSet:Set<string>){
-  let base:string|undefined
-  if(specifier.startsWith('.')){
-    base=path.posix.normalize(path.posix.join(path.posix.dirname(fromPath),specifier))
-  }else if(specifier.startsWith('@/')||specifier.startsWith('~/')){
-    const prefix=packageRoot?packageRoot+'/src/':'src/'
-    base=path.posix.normalize(prefix+specifier.slice(2))
+function resolveSpecifier(packageRoot:string,fromPath:string,specifier:string,fileSet:Map<string,ParsedFile>,mappings?:PathMappings){
+  let bases=mappings&&mappedPaths(specifier,mappings)
+  if(!bases){
+    if(specifier.startsWith('.'))bases=[path.posix.join(path.posix.dirname(fromPath),specifier)]
+    else if(specifier.startsWith('@/')||specifier.startsWith('~/'))bases=[path.posix.join(packageRoot,'src',specifier.slice(2))]
+    else return
   }
-  if(!base||!withinPackage(packageRoot,base))return undefined
-  return addExtensionCandidates(base).find(candidate=>fileSet.has(candidate))
+  for(const base of bases){
+    if(!withinPackage(packageRoot,base))continue
+    const hit=addExtensionCandidates(base).find(candidate=>fileSet.has(candidate))
+    if(hit)return hit
+  }
 }
 function containsSymbol(text:string,symbol:string){
   if(!symbol)return false
@@ -85,17 +92,6 @@ function lineLocator(source:string){
     return {line,column:offset-starts[line-1]}
   }
 }
-function scriptBlocks(source:string){
-  const blocks:{content:string;base:number}[]=[]
-  const regex=/<script(\s[^>]*)?>([\s\S]*?)<\/script>/gi
-  let match
-  while((match=regex.exec(source))!==null){
-    if(/\bsrc\s*=/.test(match[1]??''))continue
-    const openEnd=match[0].indexOf('>')+1
-    blocks.push({content:match[2],base:match.index+openEnd})
-  }
-  return blocks
-}
 function bindingNames(name:ts.BindingName):string[]{
   if(ts.isIdentifier(name))return [name.text]
   const result:string[]=[]
@@ -109,11 +105,34 @@ function hasModifier(node:ts.Node,kind:ts.SyntaxKind){
   const modifiers=(node as ts.Node & {modifiers?:ts.NodeArray<ts.ModifierLike>}).modifiers
   return modifiers?.some(modifier=>modifier.kind===kind)??false
 }
-function parseTsInto(content:string,base:number,source:string,file:Omit<ParsedFile,'path'>,languages:{tsx?:boolean}={}){
-  const kind=languages.tsx?ts.ScriptKind.TSX:ts.ScriptKind.TS
-  const ast=ts.createSourceFile('source.ts',content,ts.ScriptTarget.Latest,true,kind)
+function parseTsInto(ast:ts.SourceFile,base:number,source:string,file:Omit<ParsedFile,'path'>,setup=false){
   const locateOrigin=lineLocator(source)
   const locate=(offset:number)=>locateOrigin(base+offset)
+  if(setup&&ast.text.includes('defineEmits')){
+    for(const site of collectEmits(ast,base))file.emits.push({...site,...locateOrigin(site.offset)})
+  }
+  const aliases=new Map<string,string[]>()
+  for(const stmt of ast.statements){
+    if(ts.isExportDeclaration(stmt)&&!stmt.moduleSpecifier&&stmt.exportClause&&ts.isNamedExports(stmt.exportClause)){
+      for(const element of stmt.exportClause.elements){
+        const local=(element.propertyName??element.name).text
+        aliases.set(local,[...aliases.get(local)??[],element.name.text])
+      }
+    }else if(ts.isExportAssignment(stmt)&&!stmt.isExportEquals&&ts.isIdentifier(stmt.expression)){
+      const local=stmt.expression.text
+      aliases.set(local,[...aliases.get(local)??[],'default'])
+    }
+  }
+  function addSymbol(name:string,offset:number,statement:ts.Node){
+    const symbol:SymbolDef={name,...locate(offset)}
+    if(statement.parent===ast){
+      const names=aliases.get(name)
+      if(hasModifier(statement,ts.SyntaxKind.ExportKeyword)){
+        symbol.exports=[hasModifier(statement,ts.SyntaxKind.DefaultKeyword)?'default':name,...names??[]]
+      }else symbol.exports=names
+    }
+    file.symbols.push(symbol)
+  }
   function visit(node:ts.Node){
     if(ts.isImportDeclaration(node)&&ts.isStringLiteral(node.moduleSpecifier)){
       const clause=node.importClause
@@ -125,24 +144,12 @@ function parseTsInto(content:string,base:number,source:string,file:Omit<ParsedFi
         file.imports.push({specifier:node.moduleSpecifier.text,defaultLocal:clause.name?.text,named,line:position.line,column:position.column})
       }
     }
-    if(ts.isFunctionDeclaration(node)&&node.name){
-      const position=locate(node.name.getStart(ast))
-      file.symbols.push({name:node.name.text,line:position.line,column:position.column,kind:'function',exported:hasModifier(node,ts.SyntaxKind.ExportKeyword)})
-    }
-    if(ts.isClassDeclaration(node)&&node.name){
-      const position=locate(node.name.getStart(ast))
-      file.symbols.push({name:node.name.text,line:position.line,column:position.column,kind:'class',exported:hasModifier(node,ts.SyntaxKind.ExportKeyword)})
-    }
-    if((ts.isInterfaceDeclaration(node)||ts.isTypeAliasDeclaration(node))&&node.name){
-      const position=locate(node.name.getStart(ast))
-      file.symbols.push({name:node.name.text,line:position.line,column:position.column,kind:'type',exported:hasModifier(node,ts.SyntaxKind.ExportKeyword)})
+    if((ts.isFunctionDeclaration(node)||ts.isClassDeclaration(node)||ts.isInterfaceDeclaration(node)||ts.isTypeAliasDeclaration(node))&&node.name){
+      addSymbol(node.name.text,node.name.getStart(ast),node)
     }
     if(ts.isVariableDeclaration(node)){
-      const exported=node.parent&&ts.isVariableDeclarationList(node.parent)&&node.parent.parent&&ts.isVariableStatement(node.parent.parent)&&hasModifier(node.parent.parent,ts.SyntaxKind.ExportKeyword)
-      for(const name of bindingNames(node.name)){
-        const position=locate(node.name.getStart(ast))
-        file.symbols.push({name,line:position.line,column:position.column,kind:'variable',exported})
-      }
+      const statement=ts.isVariableDeclarationList(node.parent)?node.parent.parent:node
+      for(const name of bindingNames(node.name))addSymbol(name,node.name.getStart(ast),statement)
     }
     if(ts.isPropertyAssignment(node)||ts.isShorthandPropertyAssignment(node)){
       const name=cleanName(node.name.getText(ast))
@@ -187,123 +194,266 @@ function parseTsInto(content:string,base:number,source:string,file:Omit<ParsedFi
   }
   visit(ast)
 }
-function parseVueTemplate(source:string,file:Omit<ParsedFile,'path'>){
-  const tree=parse(source,{parseMode:'sfc',onError:()=>{}})
-  const template=tree.children.find(node=>node.type===NodeTypes.ELEMENT&&node.tag==='template')
-  if(!template||template.type!==NodeTypes.ELEMENT)return
+const camel=(name:string)=>name.replace(/-([a-z])/g,(_,letter:string)=>letter.toUpperCase())
+
+function componentImport<T extends ResolvedImport>(tag:string,imports:T[]){
+  const local=camel(tag)
+  const pascal=local.charAt(0).toUpperCase()+local.slice(1)
+  const find=(name:string)=>imports.find(imp=>imp.defaultLocal===name||imp.named.some(named=>
+    named.local===name&&(!imp.targetPath?.endsWith('.vue')||named.imported==='default')))
+  return find(local)??(local!==pascal?find(pascal):undefined)
+}
+function* templateElements(children:RootNode['children'],offset?:number):Generator<ElementNode>{
+  for(const node of children){
+    if(node.type!==NodeTypes.ELEMENT)continue
+    if(offset!==undefined&&(offset<node.loc.start.offset||offset>node.loc.end.offset))continue
+    yield node
+    yield* templateElements(node.children,offset)
+  }
+}
+function listener(prop:DirectiveNode){
+  if(prop.name!=='on'||prop.arg?.type!==NodeTypes.SIMPLE_EXPRESSION||!prop.arg.isStatic||!prop.exp?.loc.source.trim())return
+  return {name:prop.arg.content,start:prop.loc.start.offset,offset:prop.arg.loc.start.offset}
+}
+function parseVue(source:string,file:Omit<ParsedFile,'path'>){
+  const vue=vueSource(source)
+  for(const block of vue.tree.children){
+    if(block.type!==NodeTypes.ELEMENT||block.tag!=='script'||block.props.some(p=>p.name==='src'))continue
+    const script=vue.script(block)
+    if(script)parseTsInto(script,block.children[0].loc.start.offset,source,file,block.props.some(p=>p.name==='setup'))
+  }
   const locate=lineLocator(source)
-  const visit=(children:typeof tree.children)=>{
-    for(const node of children){
-      if(node.type!==NodeTypes.ELEMENT)continue
+  for(const template of vue.tree.children){
+    if(template.type!==NodeTypes.ELEMENT||template.tag!=='template')continue
+    for(const node of templateElements(template.children)){
       const tag=node.tag
-      if(/^[A-Z]/.test(tag)||tag.includes('-')){
-        const position=locate(node.loc.start.offset)
-        const usage:TemplateUsage={tag,line:position.line,column:position.column,props:[],events:[]}
-        for(const prop of node.props){
-          if(prop.type!==NodeTypes.DIRECTIVE||!prop.exp)continue
-          const expression=prop.exp.loc.source.trim()
-          if(!expression)continue
-          const attrPosition=locate(prop.loc.start.offset)
-          if(prop.name==='bind'&&prop.arg?.type===NodeTypes.SIMPLE_EXPRESSION&&prop.arg.isStatic){
-            if(['class','style','key','ref','is'].includes(prop.arg.content))continue
-            usage.props.push({name:prop.arg.content,expression,line:attrPosition.line,column:attrPosition.column})
-          }else if(prop.name==='on'&&prop.arg?.type===NodeTypes.SIMPLE_EXPRESSION&&prop.arg.isStatic){
-            usage.events.push({name:prop.arg.content,expression,line:attrPosition.line,column:attrPosition.column})
-          }else if(prop.name==='model'){
-            usage.props.push({name:'modelValue',expression,line:attrPosition.line,column:attrPosition.column})
-            usage.events.push({name:'update:modelValue',expression,line:attrPosition.line,column:attrPosition.column})
+      const imp=componentImport(tag,file.imports)
+      if(!imp&&!/^[A-Z]|-/.test(tag))continue
+      const usage:TemplateUsage={tag,...locate(node.loc.start.offset),props:[],events:[]}
+      for(const prop of node.props){
+        if(prop.type!==NodeTypes.DIRECTIVE||!prop.exp)continue
+        const expression=prop.exp.loc.source.trim()
+        if(!expression)continue
+        const position=locate(prop.loc.start.offset)
+        if(prop.name==='bind'&&prop.arg?.type===NodeTypes.SIMPLE_EXPRESSION&&prop.arg.isStatic){
+          const name=prop.arg.content
+          if(imp&&/^[\w$]+(?:\.[\w$]+)*$/.test(expression)){
+            const key=camel(name)
+            let imports=file.parentBindings.get(key)
+            if(!imports)file.parentBindings.set(key,imports=new Set())
+            imports.add(imp)
           }
+          if(!['class','style','key','ref','is'].includes(name))usage.props.push({name,expression,...position})
+        }else if(prop.name==='model'){
+          usage.props.push({name:'modelValue',expression,...position})
+          usage.events.push({name:'update:modelValue',expression,...position})
+        }else{
+          const event=listener(prop)
+          if(event)usage.events.push({name:event.name,expression,...locate(event.offset)})
         }
-        file.templateUsages.push(usage)
       }
-      visit(node.children)
+      file.templateUsages.push(usage)
     }
   }
-  visit(template.children)
 }
 function parseFile(filePath:string,text:string):ParsedFile{
-  const file:Omit<ParsedFile,'path'>={imports:[],templateUsages:[],props:[],symbols:[],properties:[],endpoints:[]}
+  const file:Omit<ParsedFile,'path'>={imports:[],templateUsages:[],parentBindings:new Map(),emits:[],props:[],symbols:[],properties:[],endpoints:[]}
   if(/\.vue$/i.test(filePath)){
-    for(const block of scriptBlocks(text))parseTsInto(block.content,block.base,text,file)
-    parseVueTemplate(text,file)
+    parseVue(text,file)
   }else{
-    parseTsInto(text,0,text,file,{tsx:/\.(?:tsx|jsx)$/i.test(filePath)})
+    const kind=/\.(?:tsx|jsx)$/i.test(filePath)?ts.ScriptKind.TSX:ts.ScriptKind.TS
+    parseTsInto(ts.createSourceFile(filePath,text,ts.ScriptTarget.Latest,true,kind),0,text,file)
   }
   return {path:filePath,...file}
 }
+export function vueEventAt(source:string,start:number,end=start,vue=vueSource(source)){
+  for(const block of vue.tree.children){
+    if(block.type!==NodeTypes.ELEMENT||start<block.loc.start.offset||end>block.loc.end.offset)continue
+    if(block.tag==='script'&&block.props.some(p=>p.name==='setup')&&!block.props.some(p=>p.name==='src')){
+      const body=block.children[0]?.loc
+      if(!body||start<body.start.offset||end>body.end.offset||!body.source.includes('defineEmits'))continue
+      const script=vue.script(block)
+      if(!script)continue
+      for(const site of collectEmits(script,body.start.offset)){
+        const quoted=start===site.offset-1&&end===site.end+1&&/['"\x60]/.test(source[start])
+        if(quoted||(site.offset<=start&&end<=site.end)||(site.callee&&site.callee.start<=start&&end<=site.callee.end)){
+          const column=site.offset-source.lastIndexOf('\n',site.offset-1)-1
+          return {prop:site.name,offset:site.offset,event:{kind:site.kind,column}}
+        }
+      }
+    }
+    if(block.tag!=='template')continue
+    for(const node of templateElements(block.children,start)){
+      if(!/^[A-Z]|-/.test(node.tag))continue
+      for(const prop of node.props){
+        if(prop.type!==NodeTypes.DIRECTIVE)continue
+        const event=listener(prop)
+        if(event&&event.start<=start&&end<=event.offset+event.name.length){
+          const {name,offset}=event
+          return {prop:name,offset,event:{kind:'listener' as const,column:offset-source.lastIndexOf('\n',offset-1)-1}}
+        }
+      }
+    }
+  }
+}
+
 function importNames(imp:ResolvedImport){
   const names:{local:string;imported:string}[]=[]
   if(imp.defaultLocal)names.push({local:imp.defaultLocal,imported:'default'})
   names.push(...imp.named)
   return names
 }
-function resolveComponentTarget(file:ParsedFile,tag:string,packageRoot:string,fileSet:Set<string>,imports:ResolvedImport[]){
-  const pascal=tag.split('-').map(part=>part?part[0].toUpperCase()+part.slice(1):'').join('')
-  for(const imp of imports){
-    const match=imp.defaultLocal===tag||imp.defaultLocal===pascal||imp.named.some(named=>named.local===tag||named.local===pascal)
-    if(match&&imp.targetPath)return imp.targetPath
-  }
-  return undefined
+function resolveComponentTarget(tag:string,imports:ResolvedImport[]){
+  return componentImport(tag,imports)?.targetPath
 }
 const short=(text:string)=>text.length>72?text.slice(0,69)+'...':text
 
 export class ProjectRelationIndex {
   private packages=new Map<string,Map<string,ParsedFile>>()
+  private mappings=new Map<string,PathMappings>()
+  private parents=new Map<string,Map<string,Set<ParsedFile>>>()
+
+  setMappings(packageRoot:string,mappings:PathMappings){
+    this.mappings.set(packageRoot,mappings)
+  }
 
   updateFile(packageRoot:string,filePath:string,text:string){
     if(!withinPackage(packageRoot,filePath))return
+    const file=parseFile(filePath,text)
+    this.removeFile(packageRoot,filePath)
     let files=this.packages.get(packageRoot)
     if(!files){files=new Map();this.packages.set(packageRoot,files)}
-    files.set(filePath,parseFile(filePath,text))
+    files.set(filePath,file)
+    if(!file.parentBindings.size)return
+    let parents=this.parents.get(packageRoot)
+    if(!parents)this.parents.set(packageRoot,parents=new Map())
+    for(const key of file.parentBindings.keys()){
+      let entries=parents.get(key)
+      if(!entries)parents.set(key,entries=new Set())
+      entries.add(file)
+    }
   }
   removeFile(packageRoot:string,filePath:string){
     const files=this.packages.get(packageRoot)
-    if(!files)return
+    const file=files?.get(filePath)
+    if(!files||!file)return
+    const parents=this.parents.get(packageRoot)
+    if(parents){
+      for(const key of file.parentBindings.keys()){
+        const entries=parents.get(key)!
+        entries.delete(file)
+        if(!entries.size)parents.delete(key)
+      }
+      if(!parents.size)this.parents.delete(packageRoot)
+    }
     files.delete(filePath)
     if(!files.size)this.packages.delete(packageRoot)
   }
   clear(packageRoot?:string){
-    if(packageRoot===undefined)this.packages.clear()
-    else this.packages.delete(packageRoot)
+    if(packageRoot===undefined){this.packages.clear();this.mappings.clear();this.parents.clear()}
+    else{this.packages.delete(packageRoot);this.mappings.delete(packageRoot);this.parents.delete(packageRoot)}
   }
   count(packageRoot:string){return this.packages.get(packageRoot)?.size??0}
+
+  // 未解析的静态导入留给语言服务核实，不作为模型的已确认关系。
+  parentFiles(packageRoot:string,childPath:string,prop:string):string[]{
+    const files=this.packages.get(packageRoot)
+    const key=camel(prop)
+    const parents=this.parents.get(packageRoot)?.get(key)
+    if(!files?.has(childPath)||!parents)return []
+    const result:string[]=[]
+    for(const file of parents){
+      if(file.path===childPath)continue
+      for(const imp of file.parentBindings.get(key)!){
+        const target=resolveSpecifier(packageRoot,file.path,imp.specifier,files,this.mappings.get(packageRoot))
+        if(target!==undefined&&target!==childPath)continue
+        result.push(file.path)
+        break
+      }
+    }
+    return result
+  }
 
   lookup(packageRoot:string,input:IndexLookup):IndexMatch[]{
     const files=this.packages.get(packageRoot)
     if(!files)return []
-    const fileSet=new Set(files.keys())
     const currentPath=input.path
-    if(!fileSet.has(currentPath))return []
+    if(!files.has(currentPath))return []
     const symbol=(input.symbol??'').trim()
+    const propKey=camel(symbol)
     const limit=Math.max(1,input.limit??8)
     const current=files.get(currentPath)!
     const importCache=new Map<string,ResolvedImport[]>()
     const getImports=(file:ParsedFile)=>{
       const cached=importCache.get(file.path)
       if(cached)return cached
-      const resolved=file.imports.map(imp=>({...imp,targetPath:resolveSpecifier(packageRoot,file.path,imp.specifier,fileSet)}))
+      const resolved=file.imports.map(imp=>({...imp,targetPath:resolveSpecifier(packageRoot,file.path,imp.specifier,files,this.mappings.get(packageRoot))}))
       importCache.set(file.path,resolved)
       return resolved
     }
     const matches:IndexMatch[]=[]
     const add=(match:IndexMatch)=>matches.push(match)
     const currentImports=getImports(current)
-    const currentTargets=new Set(current.templateUsages.map(usage=>resolveComponentTarget(current,usage.tag,packageRoot,fileSet,currentImports)).filter((target):target is string=>Boolean(target)))
+    const atEvent=(p:{line:number;column:number;name:string})=>p.line===input.line&&p.column===input.event?.column&&p.name===symbol
+    const addChildEvents=(target:string,name:string)=>{
+      for(const site of files.get(target)?.emits??[]){
+        if(camel(site.name)!==camel(name))continue
+        const call=site.kind==='emit'
+        add({path:target,line:site.line,column:site.column,relation:'event',label:(call?'子组件触发 ':'子组件声明 ')+site.name,score:call?130:120})
+      }
+    }
+    // 显式选中事件名时，只返回这个组件标签和该事件之间可证明的关系。
+    if(input.event?.kind==='listener'){
+      for(const usage of current.templateUsages){
+        if(!usage.events.some(atEvent))continue
+        const target=resolveComponentTarget(usage.tag,currentImports)
+        if(target)addChildEvents(target,symbol)
+      }
+      return matches.sort((a,b)=>b.score-a.score).slice(0,limit)
+    }
+    if(input.event&&!current.emits.some(site=>site.kind===input.event?.kind&&atEvent(site)))return []
+    const emitted=new Set(current.emits.filter(site=>site.name===symbol||(!input.event&&site.owner===symbol)).map(site=>camel(site.name)))
+    const addListeners=(other:ParsedFile,usage:TemplateUsage)=>{
+      for(const event of usage.events){
+        if(!emitted.has(camel(event.name)))continue
+        add({path:other.path,line:event.line,column:event.column,relation:'event',label:`监听 ${event.name} → ${short(event.expression)}`,score:130})
+      }
+    }
+    if(input.event){
+      for(const other of files.values()){
+        if(other===current)continue
+        for(const usage of other.templateUsages){
+          if(resolveComponentTarget(usage.tag,getImports(other))===currentPath)addListeners(other,usage)
+        }
+      }
+      return matches.slice(0,limit)
+    }
+    const currentTargets=new Set(current.templateUsages.map(usage=>resolveComponentTarget(usage.tag,currentImports)).filter((target):target is string=>Boolean(target)))
 
+    const exports=new Set<string>()
     if(symbol){
       for(const definition of current.symbols){
-        if(definition.name===symbol)add({path:currentPath,line:definition.line,column:definition.column,relation:'definition',label:'当前文件符号',score:110})
+        if(definition.name!==symbol)continue
+        for(const name of definition.exports??[])exports.add(name)
+        add({path:currentPath,line:definition.line,column:definition.column,relation:'definition',label:'当前文件符号',score:110})
       }
       for(const prop of current.props){
-        if(prop.name===symbol)add({path:currentPath,line:prop.line,column:prop.column,relation:'propDecl',label:'组件属性声明',score:108})
+        if(camel(prop.name)===propKey)add({path:currentPath,line:prop.line,column:prop.column,relation:'propDecl',label:'组件属性声明',score:108})
       }
       for(const property of current.properties){
         if(property.name===symbol)add({path:currentPath,line:property.line,column:property.column,relation:'property',label:'属性赋值',score:104})
       }
       for(const imp of currentImports){
         if(!imp.targetPath)continue
-        if(importNames(imp).some(name=>name.local===symbol||name.imported===symbol)){
-          add({path:currentPath,line:imp.line,column:imp.column,relation:'import',label:'导入符号 '+symbol,score:92})
+        const target=files.get(imp.targetPath)!
+        for(const property of target.properties){
+          if(property.name===symbol)add({path:target.path,line:property.line,column:property.column,relation:'property',label:'依赖文件属性 '+property.name,score:65})
+        }
+        const binding=importNames(imp).find(name=>name.local===symbol)
+        if(!binding)continue
+        add({path:currentPath,line:imp.line,column:imp.column,relation:'import',label:'导入符号 '+symbol,score:92})
+        for(const definition of target.symbols){
+          if(definition.exports?.includes(binding.imported))add({path:target.path,line:definition.line,column:definition.column,relation:'definition',label:'导入定义 '+definition.name,score:105})
         }
       }
     }
@@ -311,13 +461,14 @@ export class ProjectRelationIndex {
       add({path:currentPath,line:endpoint.line,column:endpoint.column,relation:'api',label:'接口 '+endpoint.endpoint,score:symbol&&containsSymbol(endpoint.callee,symbol)?75:15})
     }
     if(symbol)for(const usage of current.templateUsages){
-      const target=resolveComponentTarget(current,usage.tag,packageRoot,fileSet,currentImports)
+      const target=resolveComponentTarget(usage.tag,currentImports)
       if(!target)continue
-      for(const prop of usage.props.filter(prop=>containsSymbol(prop.expression,symbol)||prop.name===symbol)){
+      for(const prop of usage.props.filter(prop=>containsSymbol(prop.expression,symbol)||camel(prop.name)===propKey)){
         add({path:currentPath,line:prop.line,column:prop.column,relation:'prop',label:`传给 ${path.posix.basename(target)} 的 ${prop.name}${prop.expression?' = '+short(prop.expression):''}`,score:108})
       }
       for(const event of usage.events.filter(event=>containsSymbol(event.expression,symbol))){
         add({path:currentPath,line:event.line,column:event.column,relation:'event',label:`事件 ${event.name} → ${short(event.expression)}`,score:100})
+        addChildEvents(target,event.name)
       }
     }
 
@@ -326,32 +477,23 @@ export class ProjectRelationIndex {
       const otherImports=getImports(other)
       if(symbol){
         for(const prop of other.props){
-          if(prop.name===symbol&&currentTargets.has(other.path))add({path:other.path,line:prop.line,column:prop.column,relation:'propDecl',label:`${path.posix.basename(other.path)} 的 ${prop.name} 属性`,score:102})
-        }
-        for(const property of other.properties){
-          if(property.name===symbol)add({path:other.path,line:property.line,column:property.column,relation:'property',label:'同包属性 '+property.name,score:92})
-        }
-        for(const imp of currentImports){
-          if(imp.targetPath!==other.path)continue
-          if(!importNames(imp).some(name=>name.local===symbol||name.imported===symbol))continue
-          for(const definition of other.symbols){
-            if(definition.name===symbol)add({path:other.path,line:definition.line,column:definition.column,relation:'definition',label:'导入定义 '+symbol,score:105})
-          }
+          if(camel(prop.name)===propKey&&currentTargets.has(other.path))add({path:other.path,line:prop.line,column:prop.column,relation:'propDecl',label:`${path.posix.basename(other.path)} 的 ${prop.name} 属性`,score:102})
         }
         for(const imp of otherImports){
           if(imp.targetPath!==currentPath)continue
-          if(importNames(imp).some(name=>name.local===symbol||name.imported===symbol))add({path:other.path,line:imp.line,column:imp.column,relation:'import',label:'被其他文件导入',score:70})
+          if(importNames(imp).some(name=>exports.has(name.imported)))add({path:other.path,line:imp.line,column:imp.column,relation:'import',label:'被其他文件导入',score:95})
         }
       }
       for(const usage of other.templateUsages){
-        const target=resolveComponentTarget(other,usage.tag,packageRoot,fileSet,otherImports)
+        const target=resolveComponentTarget(usage.tag,otherImports)
         if(target!==currentPath)continue
         add({path:other.path,line:usage.line,column:usage.column,relation:'component',label:'父组件使用 '+usage.tag,score:88})
-        const matchedProps=usage.props.filter(prop=>symbol&&(containsSymbol(prop.expression,symbol)||prop.name===symbol))
+        const matchedProps=usage.props.filter(prop=>symbol&&(containsSymbol(prop.expression,symbol)||camel(prop.name)===propKey))
         const pickedProps=[...matchedProps,...usage.props.filter(prop=>!matchedProps.includes(prop)).slice(0,matchedProps.length?1:3)]
         for(const prop of pickedProps){
           const matched=matchedProps.includes(prop)
           add({path:other.path,line:prop.line,column:prop.column,relation:'prop',label:`传入 ${prop.name}${prop.expression?' = '+short(prop.expression):''}`,score:matched?110:55})}
+        if(emitted.size){addListeners(other,usage);continue}
         const matchedEvents=usage.events.filter(event=>symbol&&containsSymbol(event.expression,symbol))
         for(const event of [...matchedEvents,...usage.events.filter(event=>!matchedEvents.includes(event)).slice(0,matchedEvents.length?1:2)]){
           const matched=matchedEvents.includes(event)

@@ -57,6 +57,7 @@ const instruction=[
   '批量查询示例：{"actions":[{"action":"read",...},{"action":"search",...}]}，一次最多 4 个，不能包含 finish；结果会在同一轮一起返回。',
   '{"action":"finish","summary":"一句中文结论","steps":[{"path":"工作区相对路径","line":10,"kind":"source","text":"简短中文动宾短语"}],"gap":"缺少的业务环节，完整时为空串"}',
   '追踪规则：',
+  '- 事件去向：从选中的 defineEmits 声明或 emit 调用，核对直接父组件对这个组件标签的监听，再追处理函数与结果。事件来源：从监听名反查实际导入的子组件和发出事件的位置、触发条件、参数。声明不等于实际触发，同名事件不是组件关系的证据。',
   '- 函数逻辑：从选中的函数或调用追到实现，说明关键分支、调用、返回值或副作用。纯函数的计算与返回也是结果，不要求发生请求。',
   '- 数据去向：从声明查引用，追踪实际消费、转换和影响。不要把同名符号或仅导入当作消费者。',
   '- 展示值、条件、表单、请求参数：追实际赋值、父组件传参、状态写入、转换、请求参数和响应字段。只停在当前表达式、props 边界、解构、导入或原样传递不算找到来源。',
@@ -262,12 +263,14 @@ export async function trace(start:Evidence,tools:AgentTools,ask:Ask,signal:Abort
           if(intent==='函数逻辑')return outcome||role==='transform'||(role==='source'&&(uri!==start.uri||line!==start.line))
           if(uri===start.uri&&line===start.line)return false
           if(intent==='执行流程')return outcome
+          if(intent==='事件去向'||intent==='事件来源')return outcome||role==='call'||role==='source'
           if(outcome||role==='transform'||role==='condition')return true
           return intent==='数据去向'?role==='call':role==='source'
         })
         if(!useful){
           const intermediate=steps.filter(step=>(step.uri!==start.uri||step.line!==start.line)&&(step.role==='call'||step.role==='condition'))
           const missing=intent==='执行流程'?'尚未追到处理函数的最终行为。'
+            :intent==='事件去向'||intent==='事件来源'?'尚未确认直接父子组件的事件关系。'
             :intent==='数据去向'?'尚未确认实际用途。'
             :intent==='函数逻辑'?'尚未确认函数逻辑。':'尚未确认实际来源或判断规则。'
           return {steps:intermediate.length?intermediate:partial('').steps,summary:'',gap:focus.symbol+'：'+missing+(action.gap.trim()?' '+action.gap.trim():'')}

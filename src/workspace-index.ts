@@ -1,20 +1,33 @@
 import * as v from 'vscode'
 import path from 'node:path'
-import {ProjectRelationIndex,packageRootForPath,type IndexMatch} from './project-index'
+import {ProjectRelationIndex,packageRootForPath,type IndexLookup,type IndexMatch} from './project-index'
+import {readPathMappings} from './path-mappings'
 import {inScope} from './agent'
 import {key} from './vscode-api'
 
 const SOURCE=/\.(?:vue|tsx?|jsx?)$/i
 
+type Change = {
+  timer?:ReturnType<typeof setTimeout>
+  run:()=>Promise<void>
+}
+
+type PackageEntry = {
+  index:ProjectRelationIndex
+  ready:Promise<void>
+  deferred:Map<string,v.Uri>
+  pending:Map<string,Change>
+  config?:Awaited<ReturnType<typeof readPathMappings>>
+}
+
 export class WorkspaceRelationIndex {
-  private index=new ProjectRelationIndex()
-  private packages=new Map<string,{ready:Promise<void>}>()
+  private packages=new Map<string,PackageEntry>()
   private roots=new Map<string,Promise<string[]>>()
-  private timers=new Map<string,ReturnType<typeof setTimeout>>()
+  private disposed=false
 
   private relative(workspaceRoot:v.WorkspaceFolder,uri:v.Uri){
     const rel=path.relative(workspaceRoot.uri.fsPath,uri.fsPath).split(path.sep).join('/')
-    if(!rel||rel.startsWith('../')||path.isAbsolute(rel))return
+    if(!rel||rel==='..'||rel.startsWith('../')||path.isAbsolute(rel))return
     return rel
   }
   private getRoots(workspaceRoot:v.WorkspaceFolder){
@@ -38,103 +51,175 @@ export class WorkspaceRelationIndex {
     }
     return promise
   }
-  private async packageRoot(workspaceRoot:v.WorkspaceFolder,uri:v.Uri){
-    const rel=this.relative(workspaceRoot,uri)
-    if(!rel)return
-    const roots=await this.getRoots(workspaceRoot)
-    return packageRootForPath(roots,rel)
-  }
-  private async readText(uri:v.Uri){
-    const open=v.workspace.textDocuments.find(document=>key(document.uri)===key(uri))
+  private async readText(uri:v.Uri,documents?:Map<string,v.TextDocument>){
+    const id=key(uri)
+    const open=documents?documents.get(id):v.workspace.textDocuments.find(document=>key(document.uri)===id)
     if(open)return open.getText()
     return Buffer.from(await v.workspace.fs.readFile(uri)).toString('utf8')
   }
   private cacheKey(workspaceRoot:v.WorkspaceFolder,packageRoot:string){
     return workspaceRoot.uri.fsPath+'\0'+packageRoot
   }
-  private async buildPackage(workspaceRoot:v.WorkspaceFolder,packageRoot:string){
+  private async buildPackage(workspaceRoot:v.WorkspaceFolder,packageRoot:string,roots:string[],entry:PackageEntry){
     const packageUri=packageRoot?v.Uri.file(path.resolve(workspaceRoot.uri.fsPath,packageRoot)):workspaceRoot.uri
     const found=await v.workspace.findFiles(new v.RelativePattern(packageUri,'**/*.{vue,ts,tsx,js,jsx}'),'**/{node_modules,dist,build,.git,.tmp,coverage}/**')
-    const roots=await this.getRoots(workspaceRoot)
-    const files:{uri:v.Uri;rel:string}[]=[]
+    const components=new Map<string,v.Uri>()
     for(const uri of found){
       if(uri.scheme!=='file')continue
       const rel=this.relative(workspaceRoot,uri)
       if(!rel||rel.split('/').some(segment=>segment.startsWith('.')||segment==='node_modules'))continue
       if(packageRootForPath(roots,rel)!==packageRoot)continue
-      let readable=false
-      try{readable=await inScope(workspaceRoot.uri.fsPath,uri.fsPath)}catch{}
-      if(readable)files.push({uri,rel})
+      const files=/\.vue$/i.test(rel)?components:entry.deferred
+      files.set(rel,uri)
     }
-    for(const file of files){
-      try{
-        this.index.updateFile(packageRoot,file.rel,await this.readText(file.uri))
-      }catch{}
-    }
+    await this.load(workspaceRoot,packageRoot,entry,components)
   }
-  private async ensurePackage(workspaceRoot:v.WorkspaceFolder,packageRoot:string){
+  private async load(root:v.WorkspaceFolder,packageRoot:string,entry:PackageEntry,files:Map<string,v.Uri>){
+    const documents=new Map(v.workspace.textDocuments.map(document=>[key(document.uri),document]))
+    const cacheKey=this.cacheKey(root,packageRoot)
+    const queue=files.entries()
+    // 限制并发文件读取，避免大包同时保留全部源码。语法树只在单文件解析时存活。
+    const worker=async()=>{
+      for(const [rel,uri] of queue){
+        if(this.packages.get(cacheKey)!==entry)return
+        if(entry.pending.has(rel))continue
+        try{
+          if(!await inScope(root.uri.fsPath,uri.fsPath))continue
+          entry.index.updateFile(packageRoot,rel,await this.readText(uri,documents))
+        }catch(error){
+          if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error
+        }
+      }
+    }
+    await Promise.all(Array.from({length:Math.min(files.size,8)},worker))
+  }
+  private async ensurePackage(workspaceRoot:v.WorkspaceFolder,packageRoot:string,roots:string[],full:boolean){
     const cacheKey=this.cacheKey(workspaceRoot,packageRoot)
     let entry=this.packages.get(cacheKey)
     if(!entry){
-      const ready=this.buildPackage(workspaceRoot,packageRoot).catch(error=>{
-        this.packages.delete(cacheKey)
-        throw error
-      })
-      entry={ready}
+      entry={ready:Promise.resolve(),index:new ProjectRelationIndex(),pending:new Map(),deferred:new Map()}
       this.packages.set(cacheKey,entry)
+      entry.ready=this.buildPackage(workspaceRoot,packageRoot,roots,entry)
     }
-    await entry.ready
+    try{
+      await entry.ready
+      // 首次查询父级仅解析 Vue；首次完整查询再消费同一次发现的脚本清单。
+      if(full&&entry.deferred.size){
+        const scripts=entry.deferred
+        entry.deferred=new Map()
+        entry.ready=this.load(workspaceRoot,packageRoot,entry,scripts)
+      }
+      await entry.ready
+      return entry
+    }catch(error){
+      if(this.packages.get(cacheKey)===entry)this.dropPackage(cacheKey)
+      throw error
+    }
   }
-  async lookup(workspaceRoot:v.WorkspaceFolder,sourceUri:v.Uri,line:number,symbol?:string):Promise<IndexMatch[]>{
+  private async prepare(workspaceRoot:v.WorkspaceFolder,sourceUri:v.Uri,full:boolean){
     const rel=this.relative(workspaceRoot,sourceUri)
-    if(!rel)return []
-    const packageRoot=await this.packageRoot(workspaceRoot,sourceUri)
-    if(packageRoot===undefined)return []
-    await this.ensurePackage(workspaceRoot,packageRoot)
-    return this.index.lookup(packageRoot,{path:rel,line,symbol,limit:10})
+    if(!rel)return
+    const root=workspaceRoot.uri.fsPath
+    while(!this.disposed){
+      const discovery=this.getRoots(workspaceRoot)
+      const roots=await discovery
+      if(this.roots.get(root)!==discovery)continue
+      const packageRoot=packageRootForPath(roots,rel)
+      const entry=await this.ensurePackage(workspaceRoot,packageRoot,roots,full)
+      if(this.roots.get(root)!==discovery)continue
+      const config=await readPathMappings(root,packageRoot,entry.config)
+      if(config!==entry.config){
+        entry.index.setMappings(packageRoot,config.mappings)
+        entry.config=config
+      }
+      // 父文件也可能刚编辑；等待防抖中和已开始的更新，期间的新版本同样要处理。
+      while(entry.pending.size)await Promise.all(Array.from(entry.pending.values(),change=>change.run()))
+      if(this.roots.get(root)===discovery)return {index:entry.index,packageRoot,rel}
+    }
+  }
+  async lookup(workspaceRoot:v.WorkspaceFolder,sourceUri:v.Uri,line:number,symbol?:string,event?:IndexLookup['event']):Promise<IndexMatch[]>{
+    const ready=await this.prepare(workspaceRoot,sourceUri,!event)
+    if(!ready)return []
+    const {index,packageRoot,rel}=ready
+    return index.lookup(packageRoot,{path:rel,line,symbol,event,limit:10})
+  }
+  async parentFiles(sourceUri:v.Uri,prop:string):Promise<v.Uri[]>{
+    if(sourceUri.scheme!=='file')return []
+    const workspaceRoot=v.workspace.getWorkspaceFolder(sourceUri)
+    if(!workspaceRoot)return []
+    const ready=await this.prepare(workspaceRoot,sourceUri,false)
+    if(!ready)return []
+    const {index,packageRoot,rel}=ready
+    return index.parentFiles(packageRoot,rel,prop).map(file=>v.Uri.joinPath(workspaceRoot.uri,file))
+  }
+  private dropPackage(cacheKey:string){
+    const entry=this.packages.get(cacheKey)
+    if(!entry)return
+    for(const change of entry.pending.values())if(change.timer)clearTimeout(change.timer)
+    entry.pending.clear()
+    this.packages.delete(cacheKey)
   }
   async onFileChanged(uri:v.Uri,deleted=false){
     if(uri.scheme!=='file')return
     const workspaceRoot=v.workspace.getWorkspaceFolder(uri)
     if(!workspaceRoot)return
     const rel=this.relative(workspaceRoot,uri)
-    if(!rel||!SOURCE.test(rel))return
-    const packageRoot=await this.packageRoot(workspaceRoot,uri)
-    if(packageRoot===undefined)return
-    const cacheKey=this.cacheKey(workspaceRoot,packageRoot)
-    const entry=this.packages.get(cacheKey)
-    if(!entry)return
-    try{await entry.ready}catch{return}
-    if(deleted){
-      this.index.removeFile(packageRoot,rel)
-      return
-    }
-    try{
-      if(!await inScope(workspaceRoot.uri.fsPath,uri.fsPath)){
-        this.index.removeFile(packageRoot,rel)
-        return
-      }
-      this.index.updateFile(packageRoot,rel,await this.readText(uri))
-    }catch{
-      this.index.removeFile(packageRoot,rel)
+    if(!rel)return
+    if(path.posix.basename(rel)==='package.json'){
+      const root=workspaceRoot.uri.fsPath
+      this.roots.delete(root)
+      for(const id of this.packages.keys())if(id.startsWith(root+'\0'))this.dropPackage(id)
+    }else if(SOURCE.test(rel)){
+      await this.enqueue(workspaceRoot,rel,uri,deleted,false)
     }
   }
   scheduleDocument(document:v.TextDocument){
-    if(document.uri.scheme!=='file'||!SOURCE.test(document.uri.path))return
-    const id=key(document.uri)
-    const previous=this.timers.get(id)
-    if(previous)clearTimeout(previous)
-    const timer=setTimeout(()=>{
-      this.timers.delete(id)
-      void this.onFileChanged(document.uri,false)
-    },300)
-    this.timers.set(id,timer)
+    const uri=document.uri
+    if(uri.scheme!=='file'||!SOURCE.test(uri.path))return
+    const workspaceRoot=v.workspace.getWorkspaceFolder(uri)
+    if(!workspaceRoot)return
+    const rel=this.relative(workspaceRoot,uri)
+    if(rel)void this.enqueue(workspaceRoot,rel,uri,false,true)
+  }
+  private async enqueue(workspaceRoot:v.WorkspaceFolder,rel:string,uri:v.Uri,deleted:boolean,debounce:boolean){
+    const root=workspaceRoot.uri.fsPath
+    const discovery=this.roots.get(root)
+    if(!discovery)return
+    const roots=await discovery
+    if(this.roots.get(root)!==discovery)return
+    const packageRoot=packageRootForPath(roots,rel)
+    const entry=this.packages.get(this.cacheKey(workspaceRoot,packageRoot))
+    if(!entry)return
+    const previous=entry.pending.get(rel)
+    if(previous?.timer)clearTimeout(previous.timer)
+    let running:Promise<void>|undefined
+    const change:Change={run:()=>{
+      if(change.timer)clearTimeout(change.timer)
+      return running??=update()
+    }}
+    const update=async()=>{
+      try{
+        await entry.ready
+        if(entry.pending.get(rel)!==change)return
+        entry.deferred.delete(rel)
+        const text=!deleted&&await inScope(root,uri.fsPath)?await this.readText(uri):undefined
+        // 读取过程中可能发生删除或再次编辑，旧任务不能覆盖新结果。
+        if(entry.pending.get(rel)!==change)return
+        if(text===undefined)entry.index.removeFile(packageRoot,rel)
+        else entry.index.updateFile(packageRoot,rel,text)
+      }catch{
+        if(entry.pending.get(rel)===change)entry.index.removeFile(packageRoot,rel)
+      }finally{
+        if(entry.pending.get(rel)===change)entry.pending.delete(rel)
+      }
+    }
+    entry.pending.set(rel,change)
+    if(debounce)change.timer=setTimeout(change.run,300)
+    else await change.run()
   }
   dispose(){
-    for(const timer of this.timers.values())clearTimeout(timer)
-    this.timers.clear()
-    this.packages.clear()
+    this.disposed=true
+    for(const id of this.packages.keys())this.dropPackage(id)
     this.roots.clear()
-    this.index.clear()
   }
 }

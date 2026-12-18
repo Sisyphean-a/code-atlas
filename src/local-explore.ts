@@ -1,6 +1,8 @@
 import * as v from 'vscode'
 import path from 'node:path'
-import {traceIntent,handlerInfo,returnedHandler,bindings,requiredProps,type Finding} from './analysis'
+import {handlerInfo,returnedHandler,bindings,requiredProps,type Finding} from './analysis'
+import {vueSource,type VueSource} from './vue-source'
+import type {WorkspaceRelationIndex} from './workspace-index'
 import {exportedFunction,localComputed,lookupResult,collectionRules,collectionSource,rules} from './value-rules'
 import {doc,key,locations,symbolPreview} from './vscode-api'
 
@@ -33,7 +35,10 @@ async function localDefinition(d:v.TextDocument,specifier:string|undefined,name:
   if(at!==undefined)return new v.Location(uri,file.positionAt(at))
 }
 
-export async function explore(d:v.TextDocument,prop:string,offset:number,alive:()=>boolean,tsDeclaration?:boolean){
+type LocalQuery={prop:string;offset:number;source:string;intent:string;declaration?:boolean}
+
+export async function explore(d:v.TextDocument,query:LocalQuery,alive:()=>boolean,index:WorkspaceRelationIndex,page?:VueSource){
+  const {prop,offset,source,intent,declaration:tsDeclaration}=query
   const rows:Finding[]=[{uri:key(d.uri),offset,text:prop,kind:'path'}]
   const warnings=new Set<string>()
   if(!v.workspace.isTrusted)warnings.add('受限模式：语言服务可能不可用，当前结果仅供核对。')
@@ -53,9 +58,10 @@ export async function explore(d:v.TextDocument,prop:string,offset:number,alive:(
     }catch(error){warnings.add('查询'+label+'失败：'+String(error))}
     return {rows,warnings:[...warnings]}
   }
-  if(traceIntent(d.getText(),offset)==='执行流程'){
+  const vue=page??vueSource(source)
+  if(intent==='执行流程'){
     let file=d
-    let info:ReturnType<typeof returnedHandler>=handlerInfo(d.getText(),prop)
+    let info:ReturnType<typeof returnedHandler>=handlerInfo(source,prop,vue)
     const seen=new Set<string>()
     while(info?.next){
       const {field,offset:at}=info.next
@@ -76,7 +82,7 @@ export async function explore(d:v.TextDocument,prop:string,offset:number,alive:(
     }else warnings.add('未能唯一定位处理函数，当前仅显示事件绑定。')
     return {rows,warnings:[...warnings]}
   }
-  const local=localComputed(key(d.uri),d.getText(),prop)
+  const local=localComputed(key(d.uri),source,prop,vue)
   if(local){
     rows.push(...local.rows)
     const call=local.call
@@ -94,24 +100,23 @@ export async function explore(d:v.TextDocument,prop:string,offset:number,alive:(
     }else warnings.add('已定位本地计算属性，计算过程尚未完全解析。')
     return {rows,warnings:[...warnings]}
   }
-  const candidates=await v.workspace.findFiles('**/*.vue','**/{node_modules,dist,build,.git,.tmp,coverage}/**')
-  const required=requiredProps(d.getText(),offset)
+  const required=requiredProps(source,offset,vue)
+  const candidates=await index.parentFiles(d.uri,prop)
   let matched=false,gotRefs=false
-  const kebab=prop.replace(/[A-Z]/g,c=>'-'+c.toLowerCase())
   for(const uri of candidates){
     if(!alive())return
     if(key(uri)===key(d.uri))continue
     try{
       const open=v.workspace.textDocuments.find(t=>key(t.uri)===key(uri))
       const code=open?.getText()??Buffer.from(await v.workspace.fs.readFile(uri)).toString('utf8')
-      if(!code.includes(prop)&&!code.includes(kebab))continue
-      for(const b of bindings(code,prop)){
+      const parentVue=vueSource(code)
+      for(const b of bindings(code,prop,parentVue)){
         const parent=open??await v.workspace.openTextDocument(uri)
         if(!await importedBy(d.uri,parent,b.tag,b.imported))continue
         rows.push({uri:key(uri),offset:b.offset,kind:'path',binding:b.field,text:b.field+' · 父组件传入'})
         for(const guard of b.conditions)rows.push({uri:key(uri),offset:b.tag,kind:'rule',text:'布局条件 · '+guard})
         matched=true
-        const collection=collectionSource(key(uri),code,b,required)
+        const collection=collectionSource(key(uri),code,b,required,parentVue)
         if(collection)rows.push(...collection.steps)
         const fields=new Map<string,Set<number>>()
         const references=await locations('vscode.executeReferenceProvider',parent,(collection?.position??b.offset)+1)

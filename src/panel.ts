@@ -38,9 +38,10 @@ function lessonBody({target,answer,uri,file}:LessonView,targets:Finding[]){
     const label=escape(file)+':'+line
     return '<button class="line" data-id="'+id+'" title="'+label+'" aria-label="跳转到 '+label+'">L'+line+'</button>'
   }
-  const header='<header><span>AI 函数讲解</span><button id="adjust" title="告诉我你熟悉什么、哪里还不懂">调整讲解</button></header>'+
+  const reference=target.hints.length?' · 同文件参考 '+target.hints.length+' 条':''
+  const header='<header><span>AI 函数讲解'+reference+'</span><button id="adjust" title="告诉我你熟悉什么、哪里还不懂">调整讲解</button></header>'+
     '<h1>'+escape(target.name)+'</h1>'
-  if(!answer)return header+'<div class="notice">仅分析当前函数。讲解需要模型，顶部望远镜可切换到深度追踪。</div>'+
+  if(!answer)return header+'<div class="notice">只讲当前函数，可参考同文件线索。讲解需要模型，顶部望远镜可切换到深度追踪。</div>'+
     jump({line:target.firstLine,text:target.name})
   const steps=answer.steps.map((step,i)=>'<li><span class="number">'+(i+1)+'</span><div class="body">'+inline(step.text)+'</div>'+jump(step)+'</li>').join('')
   function detail(title:string,point:Lesson['steps'][number]&{code?:string}){

@@ -1,5 +1,5 @@
 import ts from 'typescript'
-import { parse, NodeTypes } from '@vue/compiler-dom'
+import {vueSource} from './vue-source'
 import {bindings,type Anchor,type Binding,type Finding} from './analysis'
 
 const syntax = (source: string) => ts.createSourceFile('input.ts', source, ts.ScriptTarget.Latest, true)
@@ -16,12 +16,11 @@ function unwrap(n:ts.Expression):ts.Expression {
 // 只沿本次引用命中的赋值表达式展开，不在全局按字段名猜测来源。
 // 当前插值所在元素的正向布尔条件。遇到取反、析取等不能证明的表达式不缩小范围。
 // 先区分当前组件声明的计算属性和由父组件提供的属性。
-export function localComputed(uri:string, source:string, name:string){
-  const block=parse(source,{parseMode:'sfc'}).children.find(n=>n.type===NodeTypes.ELEMENT&&n.tag==='script'&&n.props.some(p=>p.name==='setup'))
-  if(!block||block.type!==NodeTypes.ELEMENT)return
-  const body=block.children.find(n=>n.type===NodeTypes.TEXT)
-  if(!body||body.type!==NodeTypes.TEXT)return
-  const base=body.loc.start.offset,file=syntax(body.loc.source)
+export function localComputed(uri:string,source:string,name:string,vue=vueSource(source)){
+  vue.check()
+  const setup=vue.setup
+  if(!setup)return
+  const {base,file}=setup
   const imports=file.statements.filter(ts.isImportDeclaration).flatMap(s=>{
     const bindings=s.importClause?.namedBindings
     if(!bindings||!ts.isNamedImports(bindings)||!ts.isStringLiteral(s.moduleSpecifier))return []
@@ -95,13 +94,11 @@ function equalitySet(e:ts.Expression,owner:string):{key:string;values:string[]}|
 export type Collection = {position:number;field:string;property:string;gate?:{key:string;values:string[]};steps:Finding[]}
 
 // 仅追踪 computed 中的数组取值，保持 Vue 原文偏移以便查询字段引用。
-export function collectionSource(uri:string,source:string,b:Binding,required:string[]):Collection|undefined{
-  const tree=parse(source,{parseMode:'sfc'})
-  const block=tree.children.find(n=>n.type===NodeTypes.ELEMENT&&n.tag==='script'&&n.props.some(p=>p.name==='setup'))
-  if(!block||block.type!==NodeTypes.ELEMENT)return
-  const body=block.children.find(n=>n.type===NodeTypes.TEXT)
-  if(!body||body.type!==NodeTypes.TEXT)return
-  const base=body.loc.start.offset,file=syntax(body.loc.source)
+export function collectionSource(uri:string,source:string,b:Binding,required:string[],vue=vueSource(source)):Collection|undefined{
+  vue.check()
+  const setup=vue.setup
+  if(!setup)return
+  const {base,file}=setup
   function computed(name:string){
     const init=file.statements.filter(ts.isVariableStatement).flatMap(s=>[...s.declarationList.declarations]).find(d=>d.name.getText()===name)?.initializer
     if(!init||!ts.isCallExpression(init)||init.expression.getText()!=='computed')return
@@ -131,7 +128,7 @@ export function collectionSource(uri:string,source:string,b:Binding,required:str
   }
   let gate:Collection['gate']
   for(const name of required){
-    const other=bindings(source,name).find(x=>x.tag===b.tag)
+    const other=bindings(source,name,vue).find(x=>x.tag===b.tag)
     const g=other&&computed(other.field)
     if(!g)continue
     gate=equalitySet(g,owner)
