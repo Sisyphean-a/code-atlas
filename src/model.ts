@@ -1,7 +1,7 @@
 import { request as http } from 'node:http'
 import { request as https } from 'node:https'
 
-export type Ask = (messages:Message[],signal:AbortSignal)=>Promise<string>
+export type Ask = (messages:Message[],signal:AbortSignal,budget?:{retried:boolean})=>Promise<string>
 export type Message = {role:'system'|'assistant'|'user';content:string}
 
 // 仅空配置走原来的环回端口。外部服务必须使用 HTTPS，保留代理路径前缀。
@@ -40,10 +40,8 @@ export function chatModel(endpoint:URL,model:string,apiKey?:string,log?:(text:st
   const request=remote?https:http
   const headers:Record<string,string>={'Content-Type':'application/json'}
   if(remote)headers.Authorization='Bearer '+apiKey
-  return (messages,signal)=>new Promise((resolve,reject)=>{
-    let attempts=0
+  return (messages,signal,budget={retried:false})=>new Promise((resolve,reject)=>{
     const attempt=()=>{
-      attempts++
       const req=request(endpoint,{method:'POST',signal,agent:false,headers},res=>{
         res.on('error',reject)
         if(res.statusCode!==200){res.resume();reject(Error('模型返回 HTTP '+res.statusCode));return}
@@ -58,12 +56,13 @@ export function chatModel(endpoint:URL,model:string,apiKey?:string,log?:(text:st
             log?.('结束原因 finish_reason: '+(choice?.finish_reason??'服务未提供'))
             const answer=choice?.message?.content
             if(choice?.finish_reason==='length'){
-              log?.('截断正文：'+(answer||'无正文'))
+              log?.('模型输出已截断，长度 '+(typeof answer==='string'?answer.length:0))
               reject(new Truncated('模型达到长度限制，已保留已有位置。请降低思考等级或调整输出额度。'))
               return
             }
             if(typeof answer!=='string'||!answer.trim()){
-              if(attempts<2&&!signal.aborted){
+              if(!budget.retried&&!signal.aborted){
+                budget.retried=true
                 log?.('模型返回空内容（可能是输出不合法被 JSON 模式清空），自动重试一次')
                 attempt()
                 return

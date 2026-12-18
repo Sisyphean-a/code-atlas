@@ -53,13 +53,36 @@ test('业务文档只允许读取 .codestable 的需求与架构 Markdown',async
   assert.equal(await inDocScope(root,path.join(root,'src','agent.ts')),false)
 })
 
-test('格式错误时仍记录发送上下文、模型原文和解析异常',async()=>{
+test('格式错误最多重试一次，日志记录位置但不包含模型正文',async()=>{
   const logs:string[]=[]
-  const raw='说明文字：{"action":"finish"'
-  await assert.rejects(trace(start,workspace(),async()=>raw,new AbortController().signal,undefined,undefined,msg=>logs.push(msg)),/完整的 JSON/)
+  const raw='{"action":"search","query":"private("GET")"}'
+  let calls=0
+  await assert.rejects(trace(start,workspace(),async messages=>{
+    calls++
+    assert.doesNotMatch(JSON.stringify(messages),/private\(/)
+    return raw
+  },new AbortController().signal,undefined,undefined,msg=>logs.push(msg)),/完整的 JSON/)
+  assert.equal(calls,2)
   assert.ok(logs.some(l=>l.includes('新增上下文')&&l.includes('context')))
-  assert.ok(logs.some(l=>l.includes('模型原文')&&l.includes(raw)))
-  assert.match(logs.at(-1)!,/JSON 解析失败/)
+  assert.doesNotMatch(logs.join(''),/private\(/)
+  assert.match(logs.at(-1)!,/JSON 解析失败.*位置 \d+/)
+})
+
+test('多条动作不猜选，纠错不增加追踪轮次，也不重复执行工具',async()=>{
+  let calls=0,searches=0
+  const result=await trace(start,workspace({search:async query=>{
+    assert.equal(query,'ok');searches++;return {hits:[],truncated:false}
+  }}),async messages=>{
+    calls++
+    if(calls===1)return '{"action":"search","query":"ignoreA"}{"action":"search","query":"ignoreB"}'
+    assert.doesNotMatch(JSON.stringify(messages),/ignoreA|ignoreB/)
+    if(calls===2)return '{"action":"search","query":"ok",}'
+    assert.equal(JSON.parse(messages.at(-1)!.content).budget.round,2)
+    assert.deepEqual(JSON.parse(messages.at(-2)!.content),{action:'search',query:'ok'})
+    return '{"action":"finish","steps":[],"gap":"无结果"}'
+  },new AbortController().signal)
+  assert.equal(result.gap,'无结果')
+  assert.deepEqual([calls,searches],[3,1])
 })
 
 test('沿页面解构和返回别名定位处理函数，只展示该函数内的调用',()=>{
@@ -355,6 +378,10 @@ test('模型返回空内容时自动重试一次，持续为空则报错',async 
   alwaysEmpty=true
   await assert.rejects(ask([],new AbortController().signal),/空内容/)
   assert.equal(calls,4)
+  // 重用同一 HTTP 服务，第一次为空，第二次返回格式错误的非空内容。
+  calls=0;alwaysEmpty=false
+  await assert.rejects(trace(start,workspace(),ask,new AbortController().signal),/缺少 action/)
+  assert.equal(calls,2)
 })
 
 test('仅允许授权工程中的源码文件',async()=>{

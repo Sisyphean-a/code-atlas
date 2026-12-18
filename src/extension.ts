@@ -308,7 +308,7 @@ export function activate(ctx:v.ExtensionContext){
           if(!session.lesson)throw Error('未选择函数')
           if(mode==='adjust')backgrounds.set(contextKey,background)
           const ask=chatModel(url,model,apiKey,log,generationParams(effort,maxTokens))
-          const answer=await teach(session.lesson.target,background,ask,signal)
+          const answer=await teach(session.lesson.target,background,ask,signal,log)
           if(job!==controller||id!==generation||signal.aborted)return
           session.lesson.answer=answer
           draw();return answer.steps.length

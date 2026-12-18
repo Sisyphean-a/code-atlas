@@ -3,6 +3,7 @@ import {NodeTypes} from '@vue/compiler-dom'
 import {vueSource,type VueSource} from './vue-source'
 import {lessonContext} from './lesson-context'
 import type {Ask} from './model'
+import {askJson} from './model-json'
 
 export type LessonTarget={
   name:string;offset:number;start:number;code:string;firstLine:number;from:number;to:number;hints:string[]
@@ -66,19 +67,18 @@ example：用最小具体输入演示，code 分行写调用、关键值变化�
 行内变量、方法和短语法用单反引号包住。code 写纯代码，不加 Markdown 围栏。不要用长段落或重复小标题。只输出 JSON，line 使用对应原文件行号，steps 至少一项，格式：
 {"summary":"用途","steps":[{"line":1,"text":"关键动作"}],"concepts":[{"line":1,"question":"具体问题？","text":"简短回答","code":"可选的对照代码"}],"example":{"line":1,"code":"示例代码","text":"观察结果"}}`
 
-export async function teach(target:LessonTarget,background:string,ask:Ask,signal:AbortSignal):Promise<Lesson>{
+export async function teach(target:LessonTarget,background:string,ask:Ask,signal:AbortSignal,log?:(message:string)=>void):Promise<Lesson>{
   const {code,firstLine,from,to}=target
   const lines=code.split(/\r\n?|\n/)
   const selected=code.slice(from,to)
   const selection=selected===code?'整个函数':{line:firstLine+code.slice(0,from).split(/\r\n?|\n/).length-1,text:selected}
   const content=JSON.stringify({background,selection,sameFileHints:target.hints.length?target.hints:undefined,code:lines.map((line,i)=>`${firstLine+i}: ${line}`).join('\n')})
-  const raw=await ask([{role:'system',content:instruction},{role:'user',content}],signal)
-  signal.throwIfAborted()
-  const data=JSON.parse(raw)
   const point=(p:Point)=>Number.isInteger(p?.line)&&p.line>=firstLine&&p.line<firstLine+lines.length&&typeof p.text==='string'&&p.text.trim()
   const filled=(value:unknown)=>typeof value==='string'&&value.trim().length>0
   const concept=(p:Lesson['concepts'][number])=>point(p)&&filled(p.question)&&(p.code===undefined||typeof p.code==='string')
-  if(!filled(data?.summary)||!Array.isArray(data.steps)||!data.steps.length||!data.steps.every(point)||
-    !Array.isArray(data.concepts)||!data.concepts.every(concept)||!point(data.example)||!filled(data.example.code))throw Error('函数讲解格式不完整或行号超出当前函数')
-  return data
+  return askJson(ask,[{role:'system',content:instruction},{role:'user',content}],signal,value=>{
+    const data=value as Lesson
+    if(filled(data?.summary)&&Array.isArray(data.steps)&&data.steps.length&&data.steps.every(point)&&
+      Array.isArray(data.concepts)&&data.concepts.every(concept)&&point(data.example)&&filled(data.example.code))return data
+  },'函数讲解格式不完整或行号超出当前函数',log)
 }

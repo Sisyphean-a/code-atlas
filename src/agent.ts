@@ -1,6 +1,7 @@
 import { realpath } from 'node:fs/promises'
 import path from 'node:path'
 import {Truncated,type Ask,type Message} from './model'
+import {askJson} from './model-json'
 
 export type Evidence = { uri:string; path?:string; offset:number; line:number; snippet:string }
 export type SearchHit = { path:string; line:number; text:string; context?:string }
@@ -78,41 +79,13 @@ export function roleName(role:TraceRole){return roles[role]}
 
 const reason=(error:unknown)=>error instanceof Error?error.message:String(error)
 
-function extractJsonAction(text:string):{action:Record<string,any>;loose:boolean}|undefined{
-  const candidates:{start:number;end:number}[]=[]
-  let depth=0,start=-1,inString=false,escape=false
-  for(let i=0;i<text.length;i++){
-    const ch=text[i]
-    if(inString){
-      if(escape)escape=false
-      else if(ch==='\\')escape=true
-      else if(ch==='"')inString=false
-      continue
-    }
-    if(ch==='"'){inString=true;continue}
-    if(depth===0&&(ch==='{'||ch==='[')){start=i;depth=1;continue}
-    if(depth>0&&(ch==='{'||ch==='[')){depth++;continue}
-    if(depth>0&&(ch==='}'||ch===']')){
-      depth--
-      if(depth===0&&start>=0){candidates.push({start,end:i+1});start=-1}
-    }
+function traceAction(value:unknown):Record<string,any>|undefined{
+  if(!value||typeof value!=='object')return
+  if(Array.isArray(value)){
+    if(value.length&&value.every(item=>typeof item?.action==='string'))return {actions:value}
+    return
   }
-  const valid:Record<string,any>[]=[]
-  let loose=false
-  for(const candidate of candidates){
-    const piece=text.slice(candidate.start,candidate.end)
-    try{
-      const value=JSON.parse(piece)
-      if(value&&typeof value==='object'&&!Array.isArray(value)){
-        valid.push(value as Record<string,any>)
-        loose=loose||text.trim()!==piece
-      }else if(Array.isArray(value)&&value.length&&value.every(item=>item&&typeof item==='object'&&!Array.isArray(item)&&typeof item.action==='string')){
-        valid.push({actions:value})
-        loose=loose||text.trim()!==piece
-      }
-    }catch{}
-  }
-  return valid.length===1?{action:valid[0],loose}:undefined
+  if(('action' in value&&typeof value.action==='string')||('actions' in value&&Array.isArray(value.actions)))return value
 }
 
 export async function trace(start:Evidence,tools:AgentTools,ask:Ask,signal:AbortSignal,parent?:ParentContext,focus?:Focus,log?:(text:string)=>void,docs?:string[],extra:Evidence[]=[]){
@@ -203,22 +176,17 @@ export async function trace(start:Evidence,tools:AgentTools,ask:Ask,signal:Abort
     const started=Date.now()
     if(round===1)log?.('系统提示词\n'+messages[0].content)
     log?.('第 '+round+' 轮 → 新增上下文\n'+messages[messages.length-1].content)
-    let raw:string
-    try{raw=await ask(messages,signal)}catch(error){
+    let action:Record<string,any>
+    try{
+      action=await askJson(ask,messages,signal,traceAction,'追踪结果缺少 action 或 actions',log)
+    }catch(error){
       signal.throwIfAborted()
       if(!(error instanceof Truncated))throw error
       return partial(error.message)
     }
-    log?.('第 '+round+' 轮 ← 模型原文 ('+(Date.now()-started)+' ms)\n'+raw+'\n[原文结束]')
     signal.throwIfAborted()
-    const parsed=extractJsonAction(raw)
-    if(!parsed){
-      log?.('JSON 解析失败：未找到单个完整的 JSON 对象')
-      throw Error('模型回复不是完整的 JSON，请查看追踪日志。')
-    }
-    const action=parsed.action
-    if(parsed.loose)log?.('已忽略 JSON 之外的文字')
-    messages.push({role:'assistant',content:raw})
+    log?.('第 '+round+' 轮 ← JSON 已解析 ('+(Date.now()-started)+' ms)')
+    messages.push({role:'assistant',content:JSON.stringify(action)})
     if(action?.action==='finish'){
       if(!Array.isArray(action.steps)||typeof action.gap!=='string'){
         feedback='finish 必须包含 steps 数组和 gap 字符串。'

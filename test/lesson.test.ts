@@ -71,6 +71,37 @@ function f(input:Huge){return a+b+c+d+e}`
   assert.doesNotMatch(hints.join(''),/Huge/)
 })
 
+test('讲解本地移除围栏和尾逗号，不改代码里的引号、反斜杠和逗号',async()=>{
+  const target=selectFunction('function f(){return 1}',0,22)!
+  let calls=0
+  const code='request("GET", "C:\\demo")\nconst s = ",} ,]"'
+  const reply={summary:'发请求',steps:[{line:1,text:'读取'}],concepts:[],example:{line:1,text:'例子',code}}
+  const raw=JSON.stringify(reply).replace('}],"concepts"','},],"concepts"').slice(0,-1)+',}'
+  const answer=await teach(target,'',async()=>{calls++;return '```json\n'+raw+'\n```'},signal)
+  assert.deepEqual(answer,reply)
+  assert.equal(calls,1)
+})
+
+test('未转义引号重新生成讲解，越界回复仍需通过校验，取消或网络异常不重试',async()=>{
+  const target=selectFunction('function f(){return 1}',0,22)!
+  const valid={summary:'请求',steps:[{line:1,text:'读取'}],concepts:[],example:{line:1,text:'示例',code:'request("GET")'}}
+  for(const raw of ['{"summary":"request("GET")"}',JSON.stringify({...valid,steps:[{line:2,text:'越界'}]})]){
+    let calls=0
+    assert.deepEqual(await teach(target,'懂 JS',async messages=>{
+      if(++calls===1)return raw
+      assert.match(JSON.stringify(messages),/懂 JS/)
+      assert.doesNotMatch(JSON.stringify(messages),/GET/)
+      return JSON.stringify(valid)
+    },signal),valid)
+    assert.equal(calls,2)
+  }
+  const controller=new AbortController()
+  let calls=0
+  await assert.rejects(teach(target,'',async()=>{calls++;controller.abort();return '{'},controller.signal),{name:'AbortError'})
+  await assert.rejects(teach(target,'',async()=>{calls++;throw Error('HTTP 502')},signal),/HTTP 502/)
+  assert.equal(calls,2)
+})
+
 test('讲解拒绝越界跳转和工具请求，不扩展为项目搜索',async()=>{
   const source='const price = () => 1'
   const target=selectFunction(source,0,source.length)!
