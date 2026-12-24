@@ -304,10 +304,12 @@ export function activate(ctx:v.ExtensionContext){
         const originDoc=await doc(pick.row.uri)
         if(id!==generation||job!==controller)return
         if(pick.row===usage&&originDoc.getText()!==session.source)throw Error('源码已改变，请重新选择。')
+        const params=generationParams(effort,maxTokens)
+        const requestHeaders=v.workspace.getConfiguration('codeAtlas').get<Record<string,unknown>>('requestHeaders',{})
+        const ask=chatModel(url,model,apiKey,log,params,requestHeaders)
         if(teaching){
           if(!session.lesson)throw Error('未选择函数')
           if(mode==='adjust')backgrounds.set(contextKey,background)
-          const ask=chatModel(url,model,apiKey,log,generationParams(effort,maxTokens))
           const answer=await teach(session.lesson.target,background,ask,signal,log)
           if(job!==controller||id!==generation||signal.aborted)return
           session.lesson.answer=answer
@@ -372,7 +374,6 @@ export function activate(ctx:v.ExtensionContext){
         if(docs.length)log('业务文档 '+docs.join('、'))
         const docEvidence=await workspace.preloadDocs(docs,[start.path??'',focus?.symbol??'',intent])
         if(docEvidence.length)log('预加载业务文档 '+docEvidence.map(e=>e.path).join('、'))
-        const params=generationParams(effort,maxTokens)
         log('生成参数 '+JSON.stringify(params))
         const mergedExtras:Evidence[]=[]
         const seenExtras=new Set<string>()
@@ -382,7 +383,7 @@ export function activate(ctx:v.ExtensionContext){
           seenExtras.add(id)
           mergedExtras.push(evidence)
         }
-        const answer=await trace(start,workspace.tools,chatModel(url,model,apiKey,log,params),signal,branch,focus,log,docs,[...mergedExtras,...docEvidence])
+        const answer=await trace(start,workspace.tools,ask,signal,branch,focus,log,docs,[...mergedExtras,...docEvidence])
         log('完成 · '+answer.steps.length+' 步'+(answer.gap?' · 断点：'+answer.gap:''))
         if(job!==controller||id!==generation||signal.aborted)return
         const steps=await Promise.all(answer.steps.map(async ({uri,line,text,role})=>{

@@ -391,6 +391,44 @@ test('仅允许授权工程中的源码文件',async()=>{
   assert.equal(await inScope(process.cwd(),path.resolve('package.json')),false)
 })
 
+test('自定义请求头按完整地址隔离，会话 ID 随 AI 操作生成并跨请求复用',async t=>{
+  const received:Record<string,string|string[]|undefined>[]=[]
+  const server=createServer((req,res)=>{
+    received.push(req.headers)
+    req.resume()
+    const content=received.length===1?'':'{"ok":true}'
+    res.end(JSON.stringify({choices:[{message:{content}}]}))
+  })
+  server.listen(0,'127.0.0.1');await once(server,'listening');t.after(()=>server.close())
+  const addr=server.address();assert.ok(addr&&typeof addr==='object')
+  const endpoint=chatEndpoint('',addr.port)
+  const headers={[endpoint.href]:{'CommandCode-Session-Id':'${sessionId}','X-Client':'code-atlas'}}
+  const startSession=(url=endpoint)=>chatModel(url,'demo',undefined,undefined,undefined,headers)
+  const signal=new AbortController().signal
+  const ask=startSession()
+  await ask([],signal)
+  await ask([],signal)
+  await startSession()([],signal)
+  await startSession(new URL('/other/chat/completions',endpoint))([],signal)
+  const ids=received.map(h=>h['commandcode-session-id'])
+  assert.equal(received.length,5)
+  assert.match(String(ids[0]),/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+  assert.deepEqual(ids.slice(1,3),[ids[0],ids[0]])
+  assert.ok(ids[3]&&ids[3]!==ids[0])
+  assert.equal(ids[4],undefined)
+  assert.deepEqual(received.map(h=>h['x-client']),['code-atlas','code-atlas','code-atlas','code-atlas',undefined])
+})
+
+test('自定义请求头拒绝覆盖认证或请求格式，以及无效的配置',()=>{
+  const endpoint=chatEndpoint('https://example.org/v1',11434)
+  for(const headers of [{authorization:'different'},{'Content-Type':'text/plain'},{HOST:'different.example'},{'Transfer-Encoding':'chunked'},{'X-Test':'a','x-test':'b'}]){
+    assert.throws(()=>chatModel(endpoint,'demo','key',undefined,undefined,{[endpoint.href]:headers}),/不可覆盖或重复/)
+  }
+  for(const headers of [null,[],{'X-Test':123},{'X-Test':'a\r\nb'},{'X Test':'a'}]){
+    assert.throws(()=>chatModel(endpoint,'demo','key',undefined,undefined,{[endpoint.href]:headers}))
+  }
+})
+
 test('模型端点重定向被拒绝，不向第二个地址请求',async t=>{
   let requests=0
   const srv=createServer((req,res)=>{requests++;res.writeHead(307,{Location:'/another'});res.end()})

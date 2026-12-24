@@ -26,6 +26,13 @@
           "scope": "application",
           "description": "DeepSeek：https://api.deepseek.com；也可填写兼容 Chat Completions 的 HTTPS 基础地址（可含 /v1）。留空使用原本机服务。"
         },
+        "codeAtlas.requestHeaders": {
+          "type": "object",
+          "default": {},
+          "scope": "application",
+          "additionalProperties": { "type": "object", "additionalProperties": { "type": "string" } },
+          "description": "按完整 Chat Completions 接口地址配置额外请求头。值填写 ${sessionId} 可为每次 AI 操作生成会话 ID。同一次操作的请求共用该 ID。"
+        },
         "codeAtlas.reasoningEffort": {
           "type": "string", "scope": "application", "default": "default",
           "enum": ["default", "disabled", "none", "minimal", "low", "medium", "high", "max"],

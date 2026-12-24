@@ -1,4 +1,5 @@
-import { request as http } from 'node:http'
+import { randomUUID } from 'node:crypto'
+import { request as http, validateHeaderName, validateHeaderValue } from 'node:http'
 import { request as https } from 'node:https'
 
 export type Ask = (messages:Message[],signal:AbortSignal,budget?:{retried:boolean})=>Promise<string>
@@ -32,14 +33,33 @@ export function generationParams(effort='default',maxTokens=4096){
 
 export class Truncated extends Error {}
 
-export function chatModel(endpoint:URL,model:string,apiKey?:string,log?:(text:string)=>void,params=generationParams()):Ask {
+const reservedHeaders=new Set([
+  'authorization','content-type','host','content-length','transfer-encoding',
+  'connection','keep-alive','expect','trailer','te','upgrade','proxy-connection','proxy-authorization'
+])
+
+export function chatModel(endpoint:URL,model:string,apiKey?:string,log?:(text:string)=>void,params=generationParams(),requestHeaders:Record<string,unknown>={}):Ask {
   const remote=endpoint.protocol==='https:'
   if(!remote&&(endpoint.protocol!=='http:'||endpoint.hostname!=='127.0.0.1'))throw Error('仅允许 HTTPS 或本机服务')
   if(!model.trim())throw Error('请填写模型名称')
   if(remote&&(!apiKey||!/^[!-~]+$/.test(apiKey)))throw Error('请设置有效的 API Key')
   const request=remote?https:http
-  const headers:Record<string,string>={'Content-Type':'application/json'}
-  if(remote)headers.Authorization='Bearer '+apiKey
+  const headers:Record<string,string>=Object.create(null)
+  headers['content-type']='application/json'
+  if(remote)headers.authorization='Bearer '+apiKey
+  const configured=requestHeaders?.[endpoint.href]
+  if(configured!==undefined){
+    if(!configured||typeof configured!=='object'||Array.isArray(configured))throw Error('请将 codeAtlas.requestHeaders 中的接口配置写成请求头对象')
+    let sessionId:string|undefined
+    for(const [name,value] of Object.entries(configured)){
+      validateHeaderName(name)
+      const key=name.toLowerCase()
+      if(reservedHeaders.has(key)||Object.hasOwn(headers,key))throw Error('请求头不可覆盖或重复：'+name)
+      if(typeof value!=='string')throw Error('请求头的值必须是字符串：'+name)
+      validateHeaderValue(name,value)
+      headers[key]=value==='${sessionId}'?(sessionId??=randomUUID()):value
+    }
+  }
   return (messages,signal,budget={retried:false})=>new Promise((resolve,reject)=>{
     const attempt=()=>{
       const req=request(endpoint,{method:'POST',signal,agent:false,headers},res=>{
