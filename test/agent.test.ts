@@ -166,6 +166,84 @@ test('紧凑步骤核对文件和条件编号；仅纠正 gap 后仍保留完整
   ])
 })
 
+test('条件直接随步骤返回，简单和嵌套路径无需编号，旧条件表的单层名称同样可核验',async()=>{
+  const result=await trace(start,workspace(),async messages=>{
+    assert.equal(messages.length,2)
+    return JSON.stringify({action:'finish',gap:'',steps:[
+      [1,5,'condition','','校验'],[1,6,'effect','有权限','打开'],[1,7,'request','有权限 › 已确认','提交'],[1,8,'effect','无权限','关闭']
+    ]})
+  },new AbortController().signal)
+  assert.deepEqual(result.steps.map(s=>s.branch),[undefined,['有权限'],['有权限','已确认'],['无权限']])
+  const old=await trace(start,workspace(),async messages=>{
+    assert.equal(messages.length,2)
+    return JSON.stringify({action:'finish',gap:'',branches:['未选择',['已选择','已确认']],steps:[[1,6,'effect',1,'返回'],[1,7,'request',2,'提交']]})
+  },new AbortController().signal)
+  assert.deepEqual(old.steps.map(s=>s.branch),[['未选择'],['已选择','已确认']])
+})
+
+test('错误条件编号和非法嵌套路径只需重发归属，不可改写原源码位置或描述',async()=>{
+  const replies=[
+    {steps:[[1,5,'condition',0,'校验'],[1,6,'effect',3,'继续']],branches:['条件A'],summary:'按条件继续',gap:''},
+    {routes:['','甲 ›  › 乙']},
+    {routes:['','条件A'],file:999}
+  ]
+  const result=await trace(start,workspace(),async messages=>{
+    if(replies.length<3)assert.match(JSON.parse(messages.at(-1)!.content).feedback,/routes/)
+    assert.ok(replies.length)
+    return JSON.stringify({action:'finish',...replies.shift()})
+  },new AbortController().signal)
+  assert.equal(replies.length,0)
+  assert.equal(result.summary,'按条件继续')
+  assert.deepEqual(result.steps.map(s=>[s.line,s.text,s.branch]),[[5,'校验',undefined],[6,'继续',['条件A']]])
+})
+
+test('完全重叠的补读明确指向已有行，后续新证据仍能读取；不把旧行号视为相同内容',async()=>{
+  const same={...start,line:6,snippet:'6: decide()\n7: run()'}
+  const query={action:'read',file:1,startLine:6,endLine:7}
+  const source=[same,{...same,snippet:'6: decide()\n7: other()\n8: save()'}]
+  const result=await trace(start,workspace({read:async()=>source.shift()!}),async messages=>{
+    const req=JSON.parse(messages.at(-1)!.content)
+    if(req.budget.round===1)return JSON.stringify(query)
+    if(req.budget.round===2){
+      assert.match(req.feedback,/6-7.*finish/)
+      assert.doesNotMatch(req.context[0].code,/run\(\)/)
+      return JSON.stringify({...query,endLine:8})
+    }
+    assert.equal(req.context[0].code,'7: other()\n8: save()')
+    assert.equal(req.feedback,undefined)
+    return JSON.stringify({action:'finish',steps:[[1,8,'effect',0,'保存']],gap:''})
+  },new AbortController().signal,undefined,undefined,undefined,undefined,[same])
+  assert.equal(result.steps[0].line,8)
+})
+
+test('搜索和定义返回已给出的代码时提示收束；同一命中的新上下文仍按原行号提供',async()=>{
+  const first={path:start.path!,line:5,text:'{{ label }}',context:start.snippet}
+  const hits=[first,{...first,context:start.snippet+'\n6: changed()'}]
+  const tools=workspace({
+    search:async()=>({hits:[hits.shift()!],truncated:false}),
+    definition:async()=>[start]
+  })
+  await trace(start,tools,async messages=>{
+    const {budget,feedback,hits,context}=JSON.parse(messages.at(-1)!.content)
+    const search={action:'search',query:'label'}
+    if(budget.round===1)return JSON.stringify(search)
+    if(budget.round===2){
+      assert.equal(hits[0].context,undefined)
+      assert.equal(hits[0].file,1)
+      assert.match(feedback,/finish/)
+      return JSON.stringify(search)
+    }
+    if(budget.round===3){
+      assert.equal(hits[0].context,'6: changed()')
+      assert.equal(feedback,undefined)
+      return JSON.stringify({action:'definition',file:1,line:5,symbol:'label'})
+    }
+    assert.match(feedback,/finish/)
+    assert.equal(context[0].line,5)
+    return JSON.stringify({action:'finish',steps:[[1,6,'effect','','更新']],gap:''})
+  },new AbortController().signal)
+})
+
 test('长读取可借用空闲段，但同轮多个文件总计不超过四段',async()=>{
   const reads:number[]=[]
   const tools=workspace({read:async(path,line,_end,_name,blocks)=>{

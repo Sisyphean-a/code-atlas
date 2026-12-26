@@ -85,6 +85,62 @@ task.busy=true
   assert.deepEqual(await trace(text.lastIndexOf('busy"')),[])
 })
 
+test('模板解包组合函数返回的 shallowRef：整体赋值追到请求，其他字段和嵌套普通 value 不混入',async()=>{
+  const sources:Record<string,string>={
+    'app/View.vue':`<script setup lang="ts">
+import {usePanel} from './panel'
+const {state:dialog}=usePanel()
+</script><template><Popup :products="dialog.products"/></template>`,
+    'app/panel.ts':`import {shallowRef as box} from 'vue'
+import {load as fetchList} from './api'
+export function usePanel(){
+  const state=box()
+  async function open(){
+    const {list:items}=await fetchList()
+    if(!items.length) return
+    state.value={products:items, debug:other}
+  }
+  function change(){
+    state.value.title='unrelated'
+    state.value.products=[]
+  }
+  return {state}
+}`,
+    'app/api.ts':`export function load(){
+  return request({
+    url:'/list'
+  })
+}
+export function other(){return request('/other')}`
+  }
+  const index=new ProjectRelationIndex(),path='app/View.vue'
+  for(const [file,text] of Object.entries(sources))index.updateFile('app',file,text)
+  const collect=()=>valueContext({path,expression:'dialog.products',offset:sources[path].lastIndexOf('products')},(from,spec)=>index.importPath('app',from,spec),async p=>sources[p])
+  const rows=await collect(),panel=rows.find(r=>r.path==='app/panel.ts')!
+  assert.deepEqual(panel.writes.map(w=>w.line),[8,12])
+  for(const n of [5,6,7])assert.ok(panel.lines.includes(n),'缺少函数、请求或守卫 '+n)
+  const api=rows.find(r=>r.path==='app/api.ts')!
+  assert.ok(api.lines.includes(3)&&!api.lines.includes(6))
+  sources['app/panel.ts']=sources['app/panel.ts'].replace("from 'vue'","from './unrelated'")
+  assert.deepEqual((await collect()).flatMap(r=>r.writes),[])
+})
+
+test('同一 prop 的多个提前返回保留各自所属函数',async()=>{
+  const parent='<script setup>const busy=ref(false)</script><template><Child :busy="busy"/></template>'
+  const child=`<script setup>
+const props=defineProps()
+function toggle(){
+  if(props.busy)return
+}
+function close(){
+  if(props.busy)return
+}
+</script>`
+  const result=await valueContext({path:'A.vue',expression:'busy',offset:parent.lastIndexOf('busy')},()=>undefined,async p=>p==='A.vue'?parent:child,{path:'B.vue',prop:'busy'})
+  const lines=result.find(r=>r.path==='B.vue')!.lines
+  for(const n of [3,4,6,7])assert.ok(lines.includes(n))
+})
+
 test('TS 从实际选中的词法绑定出发，循环依赖不无限展开，动态属性和无法解析的导入不猜测',async()=>{
   const text=`import {make} from './missing'
 const task=make()

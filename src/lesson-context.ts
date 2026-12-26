@@ -1,17 +1,7 @@
 import ts from 'typescript'
 import {NodeTypes,type TemplateChildNode} from '@vue/compiler-dom'
 import type {VueSource} from './vue-source'
-
-// 只绑定现有语法树，不访问文件系统，也不跟随 import 或加载标准库。
-function localChecker(file:ts.SourceFile){
-  const host:ts.CompilerHost={
-    getSourceFile:name=>name===file.fileName?file:undefined,
-    getDefaultLibFileName:()=>'',writeFile:()=>{},getCurrentDirectory:()=>'',
-    getCanonicalFileName:name=>name,useCaseSensitiveFileNames:()=>true,getNewLine:()=>'\n',
-    fileExists:()=>false,readFile:()=>undefined
-  }
-  return ts.createProgram([file.fileName],{noLib:true,noResolve:true,types:[]},host).getTypeChecker()
-}
+import {localChecker} from './analysis'
 
 const printer=ts.createPrinter({removeComments:true})
 const typeText=(node:ts.Node)=>printer.printNode(ts.EmitHint.Unspecified,node,node.getSourceFile())

@@ -2,6 +2,17 @@ import ts from 'typescript'
 import { NodeTypes } from '@vue/compiler-dom'
 import {vueSource} from './vue-source'
 
+// 只绑定现有语法树，不访问文件系统，也不跟随 import 或加载标准库。
+export function localChecker(file:ts.SourceFile){
+  const host:ts.CompilerHost={
+    getSourceFile:name=>name===file.fileName?file:undefined,
+    getDefaultLibFileName:()=>'',writeFile:()=>{},getCurrentDirectory:()=>'',
+    getCanonicalFileName:name=>name,useCaseSensitiveFileNames:()=>true,getNewLine:()=>'\n',
+    fileExists:()=>false,readFile:()=>undefined
+  }
+  return ts.createProgram([file.fileName],{noLib:true,noResolve:true,types:[],allowJs:true},host).getTypeChecker()
+}
+
 export type Anchor = { uri: string; offset: number }
 
 const syntax = (source: string) => ts.createSourceFile('input.ts', source, ts.ScriptTarget.Latest, true)

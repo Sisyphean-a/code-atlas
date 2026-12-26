@@ -1,6 +1,7 @@
 import ts from 'typescript'
 import {NodeTypes,type TemplateChildNode} from '@vue/compiler-dom'
 import {vueSource} from './vue-source'
+import {localChecker} from './analysis'
 
 type Origin={path:string;expression:string;offset:number}
 type Write={line:number;text:string}
@@ -13,16 +14,24 @@ function script(path:string,text:string){
   if(path.endsWith('.vue')&&!setup)return
   const file=setup?.file??ts.createSourceFile(path,text,ts.ScriptTarget.Latest,true)
   const base=setup?.base??0,first=text.slice(0,base).split('\n').length
-  const checker=ts.createProgram([file.fileName],{noLib:true,noResolve:true,allowJs:true},{
-    getSourceFile:name=>name===file.fileName?file:undefined,fileExists:name=>name===file.fileName,
-    getDefaultLibFileName:()=>'',getCurrentDirectory:()=>'',getCanonicalFileName:name=>name,
-    useCaseSensitiveFileNames:()=>true,getNewLine:()=>'\n',readFile:()=>undefined,writeFile:()=>{}
-  }).getTypeChecker()
+  const checker=localChecker(file)
   const line=(pos:number)=>file.getLineAndCharacterOfPosition(pos).line+first
   const selected=new Set<number>(),writes=new Map<number,Write>()
   function add(node:ts.Node){
     const end=line(node.end)
     for(let n=line(node.getStart());n<=end&&selected.size<120;n++)selected.add(n)
+  }
+  // 同一属性可出现在多个守卫中；保留所属函数以及直接挡住写入的提前返回。
+  function context(node:ts.Node){
+    add(node)
+    for(let current=node;current.parent&&!ts.isSourceFile(current.parent);current=current.parent){
+      const parent=current.parent
+      if(ts.isFunctionLike(parent)||ts.isIfStatement(parent)||ts.isBlock(parent)&&ts.isTryStatement(parent.parent))selected.add(line(parent.getStart()))
+      if(ts.isBlock(parent)&&ts.isStatement(current)){
+        const before=parent.statements[parent.statements.indexOf(current)-1]
+        if(before&&ts.isIfStatement(before)&&!before.elseStatement&&ts.isReturnStatement(before.thenStatement))add(before)
+      }
+    }
   }
   function declaration(id:ts.Identifier){
     const symbol=ts.isShorthandPropertyAssignment(id.parent)?checker.getShorthandAssignmentValueSymbol(id.parent):checker.getSymbolAtLocation(id)
@@ -44,10 +53,25 @@ function script(path:string,text:string){
     list.push({node,members});assignments.set(dec,list)
   }
   scan(file)
-  return {path,file,page,base,selected,writes,assignments,add,line,declaration}
+  return {path,file,page,base,selected,writes,assignments,add,context,line,declaration}
 }
 
 type Script=NonNullable<ReturnType<typeof script>>
+
+function isVueRef(s:Script,decl:ts.Declaration){
+  if(!ts.isVariableDeclaration(decl)||!decl.initializer||!ts.isCallExpression(decl.initializer))return false
+  const id=decl.initializer.expression
+  if(!ts.isIdentifier(id))return false
+  const binding=s.declaration(id)
+  let name=id.text
+  if(binding){
+    if(!ts.isImportSpecifier(binding)||binding.isTypeOnly||binding.parent.parent.isTypeOnly)return false
+    const imp=binding.parent.parent.parent
+    if(!ts.isImportDeclaration(imp)||!ts.isStringLiteral(imp.moduleSpecifier)||imp.moduleSpecifier.text!=='vue')return false
+    name=binding.propertyName?.text??name
+  }
+  return name==='ref'||name==='shallowRef'||name==='computed'
+}
 
 // 模板中选中 state.busy 的任一段都要保留完整访问链；局部别名和动态下标不能套用 setup 的同名变量。
 function templateAccess(s:Script,offset:number){
@@ -100,36 +124,41 @@ export async function valueContext(origin:Origin,resolve:(from:string,specifier:
     const [name,...parts]=expression.split('.')
     for(const stmt of s.file.statements)if(ts.isVariableStatement(stmt))for(const decl of stmt.declarationList.declarations){
       const ids=ts.isObjectBindingPattern(decl.name)?decl.name.elements.map(e=>e.name):[decl.name]
-      for(const id of ids)if(ts.isIdentifier(id)&&id.text===name)await follow(s,id,[...parts,...tail])
+      const members=[...parts,...tail]
+      for(const id of ids)if(ts.isIdentifier(id)&&id.text===name)await follow(s,id,members,members.length)
     }
   }
-  async function follow(s:Script,expr:ts.Expression,parts:string[]){
-    if(ts.isParenthesizedExpression(expr)||ts.isAsExpression(expr)||ts.isNonNullExpression(expr))return follow(s,expr.expression,parts)
-    if(ts.isPropertyAccessExpression(expr))return follow(s,expr.expression,[expr.name.text,...parts])
+  // 用剩余成员数标记模板最外层绑定，穿过解构和工厂返回字段后才解包，不能给普通嵌套对象补 .value。
+  async function follow(s:Script,expr:ts.Expression,parts:string[],templateRoot?:number){
+    if(ts.isParenthesizedExpression(expr)||ts.isAsExpression(expr)||ts.isNonNullExpression(expr)||ts.isAwaitExpression(expr))return follow(s,expr.expression,parts,templateRoot)
+    if(ts.isPropertyAccessExpression(expr))return follow(s,expr.expression,[expr.name.text,...parts],templateRoot)
     if(ts.isIdentifier(expr)){
       const decl=s.declaration(expr)
       if(!decl)return
-      const key=JSON.stringify([s.path,decl.pos,parts])
+      if(templateRoot===parts.length&&isVueRef(s,decl)){
+        parts=['value',...parts]
+        templateRoot=undefined
+      }
+      const key=JSON.stringify([s.path,decl.pos,parts,templateRoot])
       if(seen.has(key)||seen.size>=40)return
       seen.add(key)
       for(const {node,members} of s.assignments.get(decl)??[]){
         if(members.some((m,i)=>i<parts.length&&m!==parts[i]))continue
-        s.add(node)
+        s.context(node)
         s.writes.set(node.getStart(),{line:s.line(node.getStart()),text:node.getText().split('\n')[0]})
-        // 写入上下文用于区分启动、正常结束、finally 和卸载时的复位。
-        for(let parent=node.parent;parent&&!ts.isSourceFile(parent);parent=parent.parent){
-          if(ts.isFunctionLike(parent)||ts.isIfStatement(parent)||ts.isBlock(parent)&&ts.isTryStatement(parent.parent))s.selected.add(s.line(parent.getStart()))
+        if(ts.isBinaryExpression(node)&&node.operatorToken.kind===ts.SyntaxKind.EqualsToken&&members.length<=parts.length){
+          await follow(s,node.right,parts.slice(members.length))
         }
       }
       if(ts.isBindingElement(decl)&&ts.isObjectBindingPattern(decl.parent)&&!decl.initializer&&!decl.dotDotDotToken){
         const parent=decl.parent.parent,key=decl.propertyName??decl.name
         if(ts.isVariableDeclaration(parent)&&parent.initializer&&ts.isIdentifier(key)){
           s.add(decl);s.selected.add(s.line(parent.initializer.getStart()))
-          await follow(s,parent.initializer,[key.text,...parts])
+          await follow(s,parent.initializer,[key.text,...parts],templateRoot)
         }
       }else if(ts.isVariableDeclaration(decl)&&decl.initializer){
         s.selected.add(s.line(decl.getStart()))
-        await follow(s,decl.initializer,parts)
+        await follow(s,decl.initializer,parts,templateRoot)
       }
       return
     }
@@ -139,8 +168,8 @@ export async function valueContext(origin:Origin,resolve:(from:string,specifier:
       if(matches.length!==1)return
       const prop=matches[0]
       s.selected.add(s.line(prop.getStart()))
-      if(ts.isPropertyAssignment(prop))await follow(s,prop.initializer,parts.slice(1))
-      if(ts.isShorthandPropertyAssignment(prop))await follow(s,prop.name,parts.slice(1))
+      if(ts.isPropertyAssignment(prop))await follow(s,prop.initializer,parts.slice(1),templateRoot)
+      if(ts.isShorthandPropertyAssignment(prop))await follow(s,prop.name,parts.slice(1),templateRoot)
       return
     }
     if(ts.isCallExpression(expr)&&ts.isIdentifier(expr.expression)){
@@ -165,7 +194,7 @@ export async function valueContext(origin:Origin,resolve:(from:string,specifier:
         }else await follow(s,arg,inner)
         return
       }
-      if(!parts.length||!imported||imported.isTypeOnly)return
+      if(!imported||imported.isTypeOnly||!parts.length&&!ts.isAwaitExpression(expr.parent))return
       const clause=imported.parent.parent,imp=clause.parent
       if(clause.isTypeOnly||!ts.isImportDeclaration(imp)||!ts.isStringLiteral(imp.moduleSpecifier))return
       const path=resolve(s.path,imp.moduleSpecifier.text)
@@ -176,7 +205,9 @@ export async function valueContext(origin:Origin,resolve:(from:string,specifier:
       const returns=factory.body.statements.filter(ts.isReturnStatement)
       if(returns.length!==1||!returns[0].expression)return
       s.add(imported);target.selected.add(target.line(factory.getStart()))
-      await follow(target,returns[0].expression,parts)
+      const result=returns[0].expression
+      if(ts.isCallExpression(result)||ts.isAwaitExpression(result))target.add(returns[0])
+      else await follow(target,result,parts,templateRoot)
       return
     }
     if(ts.isBinaryExpression(expr)||ts.isConditionalExpression(expr)||ts.isPrefixUnaryExpression(expr)){
@@ -218,7 +249,7 @@ export async function valueContext(origin:Origin,resolve:(from:string,specifier:
       const propReads=(n:ts.Node)=>{
         if(ts.isPropertyAccessExpression(n)&&n.name.text===usage.prop&&ts.isIdentifier(n.expression)){
           const decl=child.declaration(n.expression)
-          if(decl&&ts.isVariableDeclaration(decl)&&decl.initializer&&ts.isCallExpression(decl.initializer)&&decl.initializer.expression.getText()==='defineProps')child.add(n)
+          if(decl&&ts.isVariableDeclaration(decl)&&decl.initializer&&ts.isCallExpression(decl.initializer)&&decl.initializer.expression.getText()==='defineProps')child.context(n)
         }
         ts.forEachChild(n,propReads)
       }

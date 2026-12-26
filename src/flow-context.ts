@@ -1,5 +1,6 @@
 import ts from 'typescript'
 import {vueSource} from './vue-source'
+import {localChecker} from './analysis'
 
 type Script={path:string;file:ts.SourceFile;base:number}
 type Scope={script:Script;body:ts.SourceFile|ts.Block}
@@ -16,7 +17,7 @@ function callable(node:ts.Node):node is Func{
 }
 
 // 只接受唯一实现；同名嵌套函数不能靠遍历顺序消歧。
-export function functionRange(path:string,text:string,name:string){
+function uniqueFunction(path:string,text:string,name:string){
   const s=parse(path,text)
   if(!s)return
   const found:Func[]=[]
@@ -29,17 +30,94 @@ export function functionRange(path:string,text:string,name:string){
   }
   visit(s.file)
   if(found.length!==1)return
-  const fn=found[0]
-  return {start:line(s,fn.getStart()),end:line(s,fn.end)}
+  return {s,fn:found[0]}
+}
+
+export function functionRange(path:string,text:string,name:string){
+  const hit=uniqueFunction(path,text,name)
+  if(hit)return {start:line(hit.s,hit.fn.getStart()),end:line(hit.s,hit.fn.end)}
+}
+
+function routeTarget(call:ts.CallExpression){
+  const method=call.expression
+  if(!ts.isPropertyAccessExpression(method)||!['push','replace'].includes(method.name.text))return
+  const receiver=method.expression
+  const name=ts.isIdentifier(receiver)?receiver.text:ts.isPropertyAccessExpression(receiver)?receiver.name.text:''
+  if(name!=='router'&&name!=='$router')return
+  const arg=call.arguments[0]
+  if(!arg)return
+  if(ts.isStringLiteralLike(arg))return arg
+  if(!ts.isObjectLiteralExpression(arg)||arg.properties.some(p=>ts.isSpreadAssignment(p)||p.name&&ts.isComputedPropertyName(p.name)))return
+  const targets=arg.properties.filter(p=>p.name&&['path','name'].includes(p.name.getText()))
+  const field=targets[0]
+  if(targets.length===1&&ts.isPropertyAssignment(field)&&ts.isStringLiteralLike(field.initializer))return field.initializer
+}
+
+// 只记录函数自身的控制流；嵌套回调和同一行的两侧动作不能用行号消歧。
+function controlFlow(s:Script,fn:Func){
+  const forks:[number,number][]=[],exits:number[]=[],jumps:{line:number;target:string}[]=[]
+  const guards=new Set<ts.Identifier>()
+  function inspect(n:ts.Node,inGuard=false){
+    if(ts.isFunctionLike(n))return
+    const at=line(s,n.getStart())
+    if(ts.isIfStatement(n)){
+      const first=(stmt:ts.Statement)=>ts.isBlock(stmt)?stmt.statements[0]:stmt
+      const yes=first(n.thenStatement),no=n.elseStatement&&first(n.elseStatement)
+      if(yes&&no&&!ts.isIfStatement(no)&&line(s,n.thenStatement.end)<line(s,no.getStart()))forks.push([line(s,yes.getStart()),line(s,no.getStart())])
+      inspect(n.expression,true);inspect(n.thenStatement)
+      if(n.elseStatement)inspect(n.elseStatement)
+      return
+    }
+    if(ts.isReturnStatement(n)||ts.isThrowStatement(n)||ts.isCatchClause(n))exits.push(at)
+    if(ts.isCallExpression(n)){
+      if(inGuard&&ts.isIdentifier(n.expression))guards.add(n.expression)
+      const target=routeTarget(n)
+      if(target)jumps.push({line:at,target:target.text})
+    }
+    ts.forEachChild(n,child=>inspect(child,inGuard))
+  }
+  if(fn.body)inspect(fn.body)
+  return {forks,exits,jumps,guards}
+}
+
+// 入口处理函数单独预取：同时带入直接读取的局部计算属性和状态声明，不展开其他调用者。
+export function handlerContext(path:string,text:string,name:string){
+  const hit=uniqueFunction(path,text,name)
+  if(!hit)return
+  const {s,fn}=hit
+  const start=line(s,fn.getStart()),end=line(s,fn.end)
+  const {forks,exits,jumps}=controlFlow(s,fn)
+  const rows=new Set<number>()
+  for(let n=start;n<=end&&rows.size<120;n++)rows.add(n)
+  const checker=localChecker(s.file),seen=new Set<ts.Declaration>()
+  function collect(n:ts.Node){
+    if(rows.size>=120)return
+    if(ts.isIdentifier(n)){
+      const decl=checker.getSymbolAtLocation(n)?.valueDeclaration
+      if(!decl||!ts.isVariableDeclaration(decl)||!decl.initializer||seen.has(decl)||!ts.isSourceFile(decl.parent.parent.parent))return
+      seen.add(decl)
+      const value=decl.initializer
+      if(callable(value))return
+      const last=line(s,decl.end)
+      for(let i=line(s,decl.getStart());i<=last&&rows.size<120;i++)rows.add(i)
+      if(ts.isCallExpression(value)&&value.expression.getText()==='computed')ts.forEachChild(value,collect)
+      return
+    }
+    ts.forEachChild(n,collect)
+  }
+  if(fn.body)collect(fn.body)
+  const handler:[number,number]|undefined=rows.has(end)?[start,end]:undefined
+  return {start,handler,lines:[...rows].sort((a,b)=>a-b),forks:forks.filter(pair=>pair.every(n=>rows.has(n))),
+    exits:exits.filter(n=>rows.has(n)),jumps:jumps.filter(j=>rows.has(j.line))}
 }
 
 // 预取只提供可核对的原始行。动态表达式、跨包导入和不明确的返回值留给追踪工具。
-export async function flowContext(listeners:{path:string;expression:string}[],resolve:(from:string,specifier:string)=>string|undefined,read:(path:string)=>Promise<string|undefined>){
+export async function flowContext(listeners:{path:string;expression:string}[],resolve:(from:string,specifier:string)=>string|undefined,read:(path:string)=>Promise<string|undefined>,companions:Iterable<string>=[]){
   const scripts=new Map<string,Script|undefined>()
   const selected=new Map<Script,Set<number>>()
   const supporting=new Map<Script,Set<number>>()
   const functions=new Map<Script,Map<number,string>>()
-  const forks=new Map<Script,[number,number][]>()
+  const controls=new Map<Script,ReturnType<typeof controlFlow>[]>()
   const visited=new Set<string>()
   async function load(path:string){
     if(!scripts.has(path)){
@@ -87,19 +165,15 @@ export async function flowContext(listeners:{path:string;expression:string}[],re
     if(names.get(start)===fn.name?.text&&fn.name)return
     add(s,fn,true)
     if(fn.name){names.set(start,fn.name.text);functions.set(s,names)}
+    const facts=controlFlow(s,fn)
+    const all=controls.get(s)??[]
+    all.push(facts);controls.set(s,all)
+    const rows=selected.get(s)!
+    for(const pair of facts.forks)for(const n of pair)rows.add(n)
+    for(const jump of facts.jumps)rows.add(jump.line)
     // 补齐当前作用域直接调用的短守卫，避免为核对一个条件重读整个工厂。
     const called=new Set<string>()
     function collect(node:ts.Node){
-      // 只把两侧独占的不同行当作互斥锚点；同一行的三元式不能仅靠行号区分。
-      if(ts.isIfStatement(node)&&node.elseStatement){
-        const first=(stmt:ts.Statement)=>ts.isBlock(stmt)?stmt.statements[0]:stmt
-        const yes=first(node.thenStatement),no=first(node.elseStatement)
-        if(yes&&no&&!ts.isIfStatement(no)&&line(s,node.thenStatement.end)<line(s,no.getStart())){
-          const pairs=forks.get(s)??[]
-          pairs.push([line(s,yes.getStart()),line(s,no.getStart())]);forks.set(s,pairs)
-          add(s,node);add(s,yes);add(s,no)
-        }
-      }
       if(ts.isCallExpression(node)&&ts.isIdentifier(node.expression))called.add(node.expression.text)
       ts.forEachChild(node,collect)
     }
@@ -216,6 +290,29 @@ export async function flowContext(listeners:{path:string;expression:string}[],re
     const script=await load(path)
     if(script)await follow({script,body:script.file},expression.split('.'))
   }
+  // 先为二次操作的触发组件预留位置，短守卫不能挤掉已知的后续分支。
+  const reserved=new Set([...scripts.keys(),...companions])
+  for(const [s,entries] of controls){
+    const calls=entries.flatMap(e=>[...e.guards])
+    if(!calls.length)continue
+    const checker=localChecker(s.file)
+    for(const id of calls){
+      const binding=checker.getSymbolAtLocation(id)?.declarations?.[0]
+      if(!binding||!ts.isImportSpecifier(binding)||binding.isTypeOnly||binding.parent.parent.isTypeOnly)continue
+      const imp=binding.parent.parent.parent
+      if(!ts.isImportDeclaration(imp)||!ts.isStringLiteral(imp.moduleSpecifier))continue
+      const path=resolve(s.path,imp.moduleSpecifier.text)
+      if(!path||reserved.size>=8&&!reserved.has(path))continue
+      reserved.add(path)
+      const target=await load(path)
+      if(!target)continue
+      const name=binding.propertyName?.text??id.text
+      for(const stmt of target.file.statements){
+        if(!ts.isFunctionDeclaration(stmt)||stmt.name?.text!==name||!stmt.body||!stmt.modifiers?.some(m=>m.kind===ts.SyntaxKind.ExportKeyword))continue
+        if(line(target,stmt.end)-line(target,stmt.getStart())<32){add(s,binding);add(target,stmt,true)}
+      }
+    }
+  }
   return Array.from(selected,([s,rows])=>{
     for(const n of supporting.get(s)??[]){
       if(rows.size>=120)break
@@ -223,6 +320,10 @@ export async function flowContext(listeners:{path:string;expression:string}[],re
     }
     const lines=[...rows].sort((a,b)=>a-b).slice(0,120)
     const handlers=[...functions.get(s)??[]].filter(([n])=>lines.includes(n)).map(([line,name])=>({line,name}))
-    return {path:s.path,lines,handlers,forks:(forks.get(s)??[]).filter(pair=>pair.every(n=>lines.includes(n)))}
+    const facts=controls.get(s)??[]
+    return {path:s.path,lines,handlers,
+      forks:facts.flatMap(f=>f.forks).filter(pair=>pair.every(n=>lines.includes(n))),
+      exits:facts.flatMap(f=>f.exits).filter(n=>lines.includes(n)),
+      jumps:facts.flatMap(f=>f.jumps).filter(j=>lines.includes(j.line))}
   })
 }

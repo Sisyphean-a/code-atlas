@@ -7,7 +7,7 @@ import {typescriptTarget,traceIntent,interpolation,groupFindings,visible,type Fi
 import {explore} from './local-explore'
 import {selectFunction,teach,type LessonTarget,type Lesson} from './lesson'
 import {createWorkspaceTools} from './workspace-tools'
-import {functionRange} from './flow-context'
+import {handlerContext} from './flow-context'
 import {WorkspaceCache} from './workspace-cache'
 import {WorkspaceRelationIndex} from './workspace-index'
 import {vueSource,type VueSource} from './vue-source'
@@ -64,9 +64,9 @@ export function activate(ctx:v.ExtensionContext){
   const traces=new Map<TraceRow|undefined,TracePage>()
   // 只保存原始预取的行号。深入时重新验证路径并从当前文档取行，不重放旧源码或模型回复。
   const prefetch=new Map<string,Set<number>>()
-  const writeRows:TraceRow[]=[]
+  const writeRows:TraceRow[]=[],jumpRows:TraceRow[]=[]
   function cancelJob(){job?.abort();job=undefined}
-  function stopTrace(){cancelJob();traces.clear();prefetch.clear();writeRows.length=0}
+  function stopTrace(){cancelJob();traces.clear();prefetch.clear();writeRows.length=0;jumpRows.length=0}
   function parents(node:TraceRow|undefined){
     const path:(TraceRow|undefined)[]=[]
     while(node){node=traces.get(node)?.parent;path.push(node)}
@@ -129,18 +129,21 @@ export function activate(ctx:v.ExtensionContext){
     const view=traces.get(node)
     const inferred=view?.steps??[],gap=view?.gap??''
     const sections:Section[]=[]
-    // 赋值点按源码展示，不当作顺序执行步骤；即使模型漏报，所有已找到的位置仍可跳转。
-    function stateWrites(){
-      if(node||!writeRows.length)return
-      const missing=writeRows.some(w=>!inferred.some(step=>step.uri===w.uri&&step.line===w.line))
-      sections.push({title:'本地状态写入',expanded:missing,entries:writeRows.map(w=>sourceItem(w,w.text,w.line))})
+    // 静态位置单列，不当作依次执行的步骤；模型漏报的位置仍然可跳转。
+    function localEvidence(){
+      if(node)return
+      for(const [title,rows] of [['本地状态写入',writeRows],['候选跳转',jumpRows]] as const){
+        if(!rows.length)continue
+        const missing=rows.some(w=>!inferred.some(step=>step.uri===w.uri&&step.line===w.line))
+        sections.push({title,expanded:missing,entries:rows.map(w=>sourceItem(w,w.text,w.line))})
+      }
     }
     if(inferred.length||node){
       const entries=inferred.map(r=>({...sourceItem(r,r.text,r.line),role:r.role,branch:r.branch,visited:traces.has(r)}))
       const keySteps=entries.filter(e=>e.role!=='pass'||e.branch?.length)
       if(entries.length)sections.push({title:node?'节点深入':current.intent,expanded:true,inferred:true,conclusion:view?.summary,entries:keySteps.length?keySteps:entries})
       if(keySteps.length&&keySteps.length<entries.length)sections.push({title:'完整传递路径',expanded:false,inferred:true,entries})
-      stateWrites()
+      localEvidence()
       if(!node&&current.event)append('本地事件位置',result.rows.slice(1))
       const warnings=node?[]:result.warnings.filter(w=>w!=='已找到传值关系，尚未解析出固定文案。')
       const trail=node?{parents:parents(node).map(row=>row?.text??prop),origin:{...sourceItem(node,node.text,node.line),branch:node.branch}}:undefined
@@ -151,7 +154,7 @@ export function activate(ctx:v.ExtensionContext){
       display(current.prop,'',[],gap,{...current.lesson,uri:key(current.d),file:path.basename(current.d.path)})
       return
     }
-    stateWrites()
+    localEvidence()
     const groups=groupFindings(visible(result.rows,scene))
     for(const [name,values] of groups.scenes){
       const decision=values[0].guards?.[0]
@@ -426,6 +429,14 @@ export function activate(ctx:v.ExtensionContext){
           evidence.snippet=lines.map(n=>n+': '+file.lineAt(n-1).text.slice(0,300)).join('\n')
           return evidence
         }
+        function addJumps(file:v.TextDocument,jumps:NonNullable<Evidence['jumps']>){
+          const uri=key(file.uri)
+          for(const {line,target} of jumps){
+            const offset=file.offsetAt(file.lineAt(line-1).range.start)
+            jumpRows.push({uri,offset,line,text:target,kind:'path'})
+          }
+        }
+        let briefHandler=false
         const handlerRow=intent==='执行流程'?sourceRows.find(row=>row.text.startsWith('事件处理函数')):undefined
         if(node){
           const route=node===session.node?parents(node):[...parents(session.node),session.node]
@@ -466,16 +477,20 @@ export function activate(ctx:v.ExtensionContext){
             extras.push(target===usage||!session.declaration?workspace.definitionSnippet(file,target.offset):workspace.snippet(file,target.offset))
           }
         }else if(handlerRow){
+          if(!await workspace.allowed(v.Uri.parse(handlerRow.uri)))throw Error('事件处理函数不在可读源码范围内')
           const handlerDoc=await doc(handlerRow.uri)
+          if(job!==controller||id!==generation||signal.aborted)return
           const handlerLine=handlerDoc.positionAt(handlerRow.offset).line+1
-          const range=functionRange(handlerDoc.fileName,handlerDoc.getText(),selected)
-          const last=range?.start===handlerLine?range.end:handlerLine+55
-          const evidence=workspace.rangeSnippet(handlerDoc,Math.max(1,handlerLine-1),Math.min(handlerDoc.lineCount,handlerLine+55,last))
-          extras.push(evidence)
-          log('预取事件处理函数 '+(evidence.path??'')+':'+handlerLine)
+          const context=handlerContext(handlerDoc.fileName,handlerDoc.getText(),selected)
+          if(context?.start===handlerLine){
+            const {lines,handler,forks,exits,jumps}=context
+            extras.push({...selectedLines(handlerDoc,lines),handler,forks,exits,jumps})
+            addJumps(handlerDoc,jumps)
+          }else extras.push(workspace.rangeSnippet(handlerDoc,Math.max(1,handlerLine-1),Math.min(handlerDoc.lineCount,handlerLine+55)))
+          log('预取事件处理函数 '+workspace.relPath(handlerDoc.uri)+':'+handlerLine)
         }else if(!session.event&&focus&&start.path){
           try{
-            const found=await workspace.tools.definition({path:start.path,line:start.line,symbol:focus.symbol})
+            const found=await workspace.tools.definition({path:start.path,line:start.line,symbol:branch?.field??focus.symbol})
             extras.push(...found.slice(0,2))
             if(found.length)log('预取定义 '+found.map(e=>(e.path??'')+':'+e.line).join('、'))
           }catch(error){
@@ -521,18 +536,20 @@ export function activate(ctx:v.ExtensionContext){
             const flow=await relationIndex.listenerContext(root,originDoc.uri,matches,async rel=>(await source(rel))?.getText())
             if(job!==controller||id!==generation||signal.aborted)return
             const candidates:Finding[]=[]
-            for(const {path:rel,lines,handlers,forks} of flow){
+            briefHandler=!matches.some(m=>m.listener)&&extras.some(e=>e.handler&&e.handler[1]-e.handler[0]<32)
+            for(const {path:rel,lines,handlers,forks,exits,jumps} of flow){
               const file=sources.get(rel)!
-              indexed.push({...selectedLines(file,lines),forks})
+              indexed.push({...selectedLines(file,lines),forks,exits,jumps})
+              addJumps(file,jumps)
               for(const handler of handlers){
                 const uri=key(file.uri),offset=file.offsetAt(file.lineAt(handler.line-1).range.start)
                 if(!sourceRows.some(r=>r.uri===uri&&r.offset===offset))candidates.push({uri,offset,text:'候选实现 · '+handler.name,kind:'path'})
               }
               log('预取调用关系 '+rel+' · '+lines.length+' 行')
             }
-            if(candidates.length){
+            if(candidates.length||jumpRows.length){
               sourceRows.push(...candidates);draw()
-              log('本地候选实现预览 · '+candidates.length+' 处 · 入口起 '+Math.round(performance.now()-started)+' ms')
+              log('本地候选实现预览 · '+candidates.length+' 处 · 候选跳转 '+jumpRows.length+' 处 · 入口起 '+Math.round(performance.now()-started)+' ms')
             }
           }else if(!node&&['数据来源','数据去向','显示条件','禁用条件','表单读写'].includes(intent)){
             const child=branch?.usage.path?{path:branch.usage.path,prop:branch.prop}:undefined
@@ -558,7 +575,8 @@ export function activate(ctx:v.ExtensionContext){
         mark('关系索引与片段预取')
         const docs=await workspace.discoverDocs(v.Uri.parse(pick.row.uri))
         if(docs.length)log('业务文档 '+docs.join('、'))
-        const docEvidence=node?[]:await workspace.preloadDocs(docs,[start.path??'',focus?.symbol??'',intent,...sources.keys()])
+        // 已给出短处理函数且无父监听时，只列出文档入口，仍允许按需读取。
+        const docEvidence=node||briefHandler?[]:await workspace.preloadDocs(docs,[start.path??'',focus?.symbol??'',intent,...sources.keys()])
         if(docEvidence.length)log('预加载业务文档 '+docEvidence.map(e=>e.path).join('、'))
         mark('业务文档发现与预加载')
         log('生成参数 '+JSON.stringify(params))
@@ -604,7 +622,7 @@ export function activate(ctx:v.ExtensionContext){
     if(current)uris.add(key(current.d))
     if(result)for(const row of result.rows)uris.add(row.uri)
     for(const view of traces.values())for(const row of view.steps)uris.add(row.uri)
-    for(const row of writeRows)uris.add(row.uri)
+    for(const row of [...writeRows,...jumpRows])uris.add(row.uri)
     return uris
   }
   // 只有当前结果展示的源码变化才使结果失效，浏览其他文件不打断探索。

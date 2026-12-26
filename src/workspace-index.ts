@@ -176,7 +176,6 @@ export class WorkspaceRelationIndex {
     if(!listeners.length)return []
     const ready=await this.prepare(root,uri,true)
     if(!ready)return []
-    const flow=await flowContext(listeners,(from,spec)=>ready.index.importPath(ready.packageRoot,from,spec),read)
     // 补充同一父组件中的后续事件候选，仍沿用包内解析、8 个文件和每文件 120 行预算。
     const sites=new Map<string,Set<number>>()
     function include(path:string,line:number){
@@ -187,6 +186,7 @@ export class WorkspaceRelationIndex {
       include(match.path,event.listenerLine)
       include(event.path,event.line)
     }
+    const flow=await flowContext(listeners,(from,spec)=>ready.index.importPath(ready.packageRoot,from,spec),read,sites.keys())
     for(const [path,positions] of sites){
       const item=flow.find(row=>row.path===path)
       if(!item&&flow.length>=8)continue
@@ -201,7 +201,7 @@ export class WorkspaceRelationIndex {
       if(!lines.size)continue
       const sorted=[...lines].sort((a,b)=>a-b)
       if(item)item.lines=sorted
-      else flow.push({path,lines:sorted,handlers:[],forks:[]})
+      else flow.push({path,lines:sorted,handlers:[],forks:[],jumps:[],exits:[]})
     }
     return flow
   }

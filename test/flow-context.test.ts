@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import {flowContext,functionRange} from '../src/flow-context'
+import {flowContext,functionRange,handlerContext} from '../src/flow-context'
 import {ProjectRelationIndex} from '../src/project-index'
 
 const files:Record<string,string>={
@@ -94,6 +94,60 @@ ${'  tick()\n'.repeat(130)}
   const snippet=view.lines.map(n=>source.split('\n')[n-1]).join('\n')
   assert.ok(view.lines.length<=120)
   for(const expected of ['switch (mode)',"case 'draft'",'storeDraft()', 'default:', 'submit()',"path: '/done'"])assert.ok(snippet.includes(expected),expected)
+})
+
+test('短事件首轮保留完整函数、真实依赖、互斥动作和退出点，不引入同名遮蔽变量',()=>{
+  const source=`<script setup>
+const locked=ref(false)
+const disabled=computed(()=>locked.value)
+const choice=ref('unrelated')
+function toggle(choice){
+  if(disabled.value)return
+  if(choice) remove()
+  else insert()
+}
+</script>`
+  const result=handlerContext('Card.vue',source,'toggle')!
+  assert.deepEqual(result.handler,[5,9])
+  assert.deepEqual(result.lines,[2,3,5,6,7,8,9])
+  assert.deepEqual(result.forks,[[7,8]])
+  assert.deepEqual(result.exits,[6])
+})
+
+test('直接导入的短守卫只沿实际绑定取证，形参遮蔽时不选同名导入',async()=>{
+  const source=`import {valid as check} from './guard'
+function save(){
+  if(!check())return
+  send()
+}`
+  const lookup=(text:string)=>flowContext([{path:'view.ts',expression:'save'}],()=> 'guard.ts',async path=>path==='view.ts'?text:'export function valid(){return ready}')
+  assert.ok((await lookup(source)).some(r=>r.path==='guard.ts'))
+  assert.ok(!(await lookup(source.replace('save()','save(check)'))).some(r=>r.path==='guard.ts'))
+  const reserved=Array.from({length:7},(_,i)=>i+'.vue')
+  const rows=await flowContext([{path:'view.ts',expression:'save'}],()=> 'guard.ts',async path=>path==='view.ts'?source:'export function valid(){return ready}',reserved)
+  assert.ok(!rows.some(r=>r.path==='guard.ts'),'不能挤掉二次触发的预留位置')
+})
+
+test('首轮区分提前退出和路由落点，保留异常处理，不把普通数组 push 识别成跳转',async()=>{
+  const source=`async function submit(){
+  if(busy)return
+  try{
+    const quote=await getQuote()
+    if(!quote){
+      await options.router.replace({
+        path:'/blocked'
+      })
+      return
+    }
+    historyLog.push('/other')
+    return router.push('/done')
+  }catch(err){
+    report(err)
+  }
+}`
+  const [row]=await flowContext([{path:'save.ts',expression:'submit'}],()=>undefined,async()=>source)
+  assert.deepEqual(row.jumps,[{line:6,target:'/blocked'},{line:12,target:'/done'}])
+  assert.ok(row.exits.includes(2)&&row.exits.includes(9)&&row.exits.includes(13))
 })
 
 test('动态监听和无法解析的导入不推测目标，函数读取按 Vue 原文件行号且拒绝同名歧义',async()=>{
