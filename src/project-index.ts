@@ -12,6 +12,7 @@ export type IndexMatch = {
   relation:'definition'|'property'|'prop'|'propDecl'|'event'|'component'|'import'|'api'|'symbol'
   label:string
   score:number
+  listener?:string
 }
 export type IndexLookup = { path:string; line?:number; symbol?:string; limit?:number; event?:{kind:'listener'|'emit'|'emitDecl';column:number} }
 
@@ -374,6 +375,11 @@ export class ProjectRelationIndex {
     return result
   }
 
+  importPath(packageRoot:string,from:string,specifier:string){
+    const files=this.packages.get(packageRoot)
+    if(files?.has(from))return resolveSpecifier(packageRoot,from,specifier,files,this.mappings.get(packageRoot))
+  }
+
   lookup(packageRoot:string,input:IndexLookup):IndexMatch[]{
     const files=this.packages.get(packageRoot)
     if(!files)return []
@@ -416,7 +422,7 @@ export class ProjectRelationIndex {
     const addListeners=(other:ParsedFile,usage:TemplateUsage)=>{
       for(const event of usage.events){
         if(!emitted.has(camel(event.name)))continue
-        add({path:other.path,line:event.line,column:event.column,relation:'event',label:`监听 ${event.name} → ${short(event.expression)}`,score:130})
+        add({path:other.path,line:event.line,column:event.column,relation:'event',listener:event.expression.trim(),label:`监听 ${event.name} → ${short(event.expression)}`,score:130})
       }
     }
     if(input.event){

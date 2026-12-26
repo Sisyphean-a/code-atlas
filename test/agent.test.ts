@@ -133,6 +133,64 @@ test('同一行的预览值和采集事件分别追踪，只有转交不算执�
   assert.equal(effect.steps[0].role,'effect')
 })
 
+test('已核实的分支步骤不因缺少 gap 重写，仍明确标记未报告断点状态',async()=>{
+  const second={...start,path:'src/other.ts',uri:'file:///demo/src/other.ts',snippet:'5: submit()'}
+  for(const gap of [undefined,null]){
+    let calls=0
+    const result=await trace(start,workspace(),async messages=>{
+      assert.equal(++calls,1)
+      const {context}=JSON.parse(messages.at(-1)!.content)
+      return JSON.stringify({action:'finish',steps:[{file:context[1].file,line:5,kind:'request',text:'提交'}],gap})
+    },new AbortController().signal,undefined,{intent:'执行流程',symbol:'save',column:1},undefined,undefined,[second])
+    assert.equal(result.steps[0].path,'src/other.ts')
+    assert.match(result.gap,/未说明/)
+  }
+})
+
+test('错误编号、缺失步骤或空结果不能绕过核验，纠正 gap 时复用步骤且仍核对源码',async()=>{
+  let calls=0
+  const logs:string[]=[]
+  const step={file:1,line:5,text:'提交',kind:'request'}
+  const actions=[
+    {steps:[{...step,file:99}],gap:''},
+    {steps:[{...step,path:'src/wrong.ts'}],gap:''},
+    {gap:''},
+    {steps:[],gap:null},
+    {steps:[step],summary:'向服务提交',gap:['不可直接当作文本']},
+    {gap:'后端处理未知'}
+  ]
+  const answer=await trace(start,workspace(),async messages=>{
+    if(calls)assert.ok(JSON.parse(messages.at(-1)!.content).feedback)
+    assert.ok(calls<actions.length)
+    return JSON.stringify({action:'finish',...actions[calls++]})
+  },new AbortController().signal,undefined,undefined,line=>logs.push(line))
+  assert.equal(calls,actions.length)
+  assert.equal(answer.steps[0].path,start.path)
+  assert.equal(answer.summary,'向服务提交')
+  assert.equal(answer.gap,'后端处理未知')
+  assert.ok(logs.some(l=>l.includes('gap=array')))
+  assert.ok(!logs.join('').includes('不可直接当作文本'))
+})
+
+test('合并首轮重叠片段，按函数补读时仅新增未见源码，保留其他文件的同号行',async()=>{
+  const row={...start,uri:'file:///demo/src/A.ts',path:'src/A.ts',line:8,snippet:'8: before\n9: function pay(){'}
+  const tools=workspace({read:async(path,_start,_end,symbol)=>{
+    assert.equal(path,row.path);assert.equal(symbol,'pay')
+    return {...row,line:9,snippet:'9: function pay(){\n10:   submit()\n11: }'}
+  }})
+  let round=0
+  await trace(start,tools,async messages=>{
+    const {context}=JSON.parse(messages.at(-1)!.content)
+    if(++round===1){
+      assert.deepEqual(context.map((r:{code:string})=>r.code),[start.snippet,row.snippet+'\n11: }','8: before'])
+      return JSON.stringify({action:'read',path:row.path,symbol:'pay'})
+    }
+    assert.equal(context[0].code,'10:   submit()')
+    return JSON.stringify({action:'finish',summary:'提交',steps:[{path:row.path,line:10,kind:'request',text:'提交'}],gap:''})
+  },new AbortController().signal,undefined,undefined,undefined,undefined,[row,{...row,line:9,snippet:'9: function pay(){\n11: }'},{...start,line:8,snippet:'8: before'}])
+  assert.equal(round,2)
+})
+
 test('AI 可按需搜索、读取并查询定义，最终步骤核对真实源码位置',async()=>{
   const calls:string[]=[]
   const payloads:string[]=[]

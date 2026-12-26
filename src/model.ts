@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { request as http, validateHeaderName, validateHeaderValue } from 'node:http'
 import { request as https } from 'node:https'
+import {CompletionStream} from './completion-stream'
 
 export type Ask = (messages:Message[],signal:AbortSignal,budget?:{retried:boolean})=>Promise<string>
 export type Message = {role:'system'|'assistant'|'user';content:string}
@@ -38,12 +39,13 @@ const reservedHeaders=new Set([
   'connection','keep-alive','expect','trailer','te','upgrade','proxy-connection','proxy-authorization'
 ])
 
-export function chatModel(endpoint:URL,model:string,apiKey?:string,log?:(text:string)=>void,params=generationParams(),requestHeaders:Record<string,unknown>={}):Ask {
+export function chatModel(endpoint:URL,model:string,apiKey?:string,log?:(text:string)=>void,params=generationParams(),requestHeaders:Record<string,unknown>={},onProgress?:(message:string)=>void):Ask {
   const remote=endpoint.protocol==='https:'
   if(!remote&&(endpoint.protocol!=='http:'||endpoint.hostname!=='127.0.0.1'))throw Error('仅允许 HTTPS 或本机服务')
   if(!model.trim())throw Error('请填写模型名称')
   if(remote&&(!apiKey||!/^[!-~]+$/.test(apiKey)))throw Error('请设置有效的 API Key')
   const request=remote?https:http
+  const streaming=endpoint.origin==='https://api.deepseek.com'
   const headers:Record<string,string>=Object.create(null)
   headers['content-type']='application/json'
   if(remote)headers.authorization='Bearer '+apiKey
@@ -60,19 +62,50 @@ export function chatModel(endpoint:URL,model:string,apiKey?:string,log?:(text:st
       headers[key]=value==='${sessionId}'?(sessionId??=randomUUID()):value
     }
   }
+  let requests=0
   return (messages,signal,budget={retried:false})=>new Promise((resolve,reject)=>{
     const attempt=()=>{
-      const req=request(endpoint,{method:'POST',signal,agent:false,headers},res=>{
+      const started=performance.now(),id=++requests
+      let connected:number|undefined,sent:number|undefined,reused=false
+      const ms=(from:number|undefined,to:number|undefined)=>from===undefined||to===undefined||to<from?'未测得':Math.round(to-from)+' ms'
+      const label='模型请求 #'+id
+      log?.(label+' · 开始'+(streaming?'（流式）':'（非流式）'))
+      onProgress?.(label+' · HTTP 请求开始')
+      const req=request(endpoint,{method:'POST',signal,headers},res=>{
+        const headersAt=performance.now()
+        onProgress?.('模型请求 #'+id+' · 收到响应头（HTTP '+res.statusCode+'）')
+        log?.('耗时 · 模型请求 #'+id+' · 准备与建连 '+ms(started,connected)+(reused?'（复用连接）':'')+' · 发送 '+ms(connected,sent)+' · 等待响应头 '+ms(sent,headersAt))
         res.on('error',reject)
         if(res.statusCode!==200){res.resume();reject(Error('模型返回 HTTP '+res.statusCode));return}
-        let data=''
+        let data='',bodyStarted=false,lastProgress:number|undefined
+        const stream=streaming?new CompletionStream(chars=>{
+          const now=performance.now()
+          if(lastProgress===undefined)log?.('耗时 · '+label+' · 首个内容片段 '+ms(started,now))
+          if(lastProgress===undefined||now-lastProgress>=250){
+            lastProgress=now
+            onProgress?.(label+' · 已生成 '+chars+' 字符')
+          }
+        }):undefined
         res.setEncoding('utf8')
-        res.on('data',chunk=>{data+=chunk;if(data.length>128000)res.destroy(Error('模型响应过大'))})
+        res.on('data',chunk=>{
+          if(stream){
+            try{stream.push(chunk)}catch(error){res.destroy(error as Error)}
+            return
+          }
+          if(!bodyStarted){
+            bodyStarted=true
+            onProgress?.('模型请求 #'+id+' · 首次收到响应正文')
+          }
+          data+=chunk
+          if(data.length>128000)res.destroy(Error('模型响应过大'))
+        })
         res.on('end',()=>{
+          const end=performance.now()
+          log?.('耗时 · 模型请求 #'+id+' · 接收响应体 '+ms(headersAt,end)+' · 本次总计 '+ms(started,end))
           try{
-            const response=JSON.parse(data)
+            const response=stream?stream.result():JSON.parse(data)
             const choice=response.choices?.[0],usage=response.usage
-            log?.('Token 输入 '+(usage?.prompt_tokens??'未知')+'，输出 '+(usage?.completion_tokens??'未知')+'，其中推理 '+(usage?.completion_tokens_details?.reasoning_tokens??'未知'))
+            log?.('Token 输入 '+(usage?.prompt_tokens??'未知')+'，输出 '+(usage?.completion_tokens??'未知')+'，其中推理 '+(usage?.completion_tokens_details?.reasoning_tokens??'未知')+'，缓存命中 '+(usage?.prompt_cache_hit_tokens??'未知')+'，缓存未命中 '+(usage?.prompt_cache_miss_tokens??'未知'))
             log?.('结束原因 finish_reason: '+(choice?.finish_reason??'服务未提供'))
             const answer=choice?.message?.content
             if(choice?.finish_reason==='length'){
@@ -91,11 +124,17 @@ export function chatModel(endpoint:URL,model:string,apiKey?:string,log?:(text:st
               return
             }
             resolve(answer)
-          }catch{reject(Error('未收到有效的 Chat Completions 回复'))}
+          }catch(error){reject(stream?error:Error('未收到有效的 Chat Completions 回复'))}
         })
       })
+      req.on('socket',socket=>{
+        reused=req.reusedSocket
+        if(reused||!socket.connecting){connected=performance.now();return}
+        socket.once(remote?'secureConnect':'connect',()=>{connected=performance.now()})
+      })
+      req.once('finish',()=>{sent=performance.now()})
       req.on('error',reject)
-      req.end(JSON.stringify({model,messages,stream:false,...params}))
+      req.end(JSON.stringify({model,messages,stream:streaming,...(streaming?{stream_options:{include_usage:true}}:{}),...params}))
     }
     attempt()
   })

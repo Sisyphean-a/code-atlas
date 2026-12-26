@@ -4,6 +4,7 @@ import {ProjectRelationIndex,packageRootForPath,type IndexLookup,type IndexMatch
 import {readPathMappings} from './path-mappings'
 import {inScope} from './agent'
 import {key} from './vscode-api'
+import {flowContext} from './flow-context'
 
 const SOURCE=/\.(?:vue|tsx?|jsx?)$/i
 
@@ -24,6 +25,24 @@ export class WorkspaceRelationIndex {
   private packages=new Map<string,PackageEntry>()
   private roots=new Map<string,Promise<string[]>>()
   private disposed=false
+  private speculative?:string
+
+  // 只保留一个未被查询使用的预热包，切换工程时停止其后台读取。
+  async warmup(root:v.WorkspaceFolder,uri:v.Uri,active:()=>boolean){
+    const rel=this.relative(root,uri)
+    if(!rel||!active()||this.disposed||!await inScope(root.uri.fsPath,uri.fsPath))return
+    if(!active()||this.disposed)return
+    const discovery=this.getRoots(root)
+    const roots=await discovery
+    if(!active()||this.disposed||this.roots.get(root.uri.fsPath)!==discovery)return
+    const pkg=packageRootForPath(roots,rel)
+    const id=this.cacheKey(root,pkg)
+    if(this.speculative&&this.speculative!==id)this.dropPackage(this.speculative)
+    if(this.packages.has(id))return
+    this.speculative=id
+    const entry=await this.ensurePackage(root,pkg,roots,true)
+    if(this.packages.get(id)===entry)return entry.index.count(pkg)
+  }
 
   private relative(workspaceRoot:v.WorkspaceFolder,uri:v.Uri){
     const rel=path.relative(workspaceRoot.uri.fsPath,uri.fsPath).split(path.sep).join('/')
@@ -104,7 +123,7 @@ export class WorkspaceRelationIndex {
     try{
       await entry.ready
       // 首次查询父级仅解析 Vue；首次完整查询再消费同一次发现的脚本清单。
-      if(full&&entry.deferred.size){
+      if(full&&entry.deferred.size&&this.packages.get(cacheKey)===entry){
         const scripts=entry.deferred
         entry.deferred=new Map()
         entry.ready=this.load(workspaceRoot,packageRoot,entry,scripts)
@@ -125,6 +144,8 @@ export class WorkspaceRelationIndex {
       const roots=await discovery
       if(this.roots.get(root)!==discovery)continue
       const packageRoot=packageRootForPath(roots,rel)
+      // 前台查询接管预热任务，复用同一个 ready，之后不再因切换编辑器丢弃。
+      if(this.speculative===this.cacheKey(workspaceRoot,packageRoot))this.speculative=undefined
       const entry=await this.ensurePackage(workspaceRoot,packageRoot,roots,full)
       if(this.roots.get(root)!==discovery)continue
       const config=await readPathMappings(root,packageRoot,entry.config)
@@ -143,6 +164,13 @@ export class WorkspaceRelationIndex {
     const {index,packageRoot,rel}=ready
     return index.lookup(packageRoot,{path:rel,line,symbol,event,limit:10})
   }
+  async listenerContext(root:v.WorkspaceFolder,uri:v.Uri,matches:IndexMatch[],read:(path:string)=>Promise<string|undefined>){
+    const listeners=matches.flatMap(m=>m.listener?[{path:m.path,expression:m.listener}]:[])
+    if(!listeners.length)return []
+    const ready=await this.prepare(root,uri,true)
+    if(!ready)return []
+    return flowContext(listeners,(from,spec)=>ready.index.importPath(ready.packageRoot,from,spec),read)
+  }
   async parentFiles(sourceUri:v.Uri,prop:string):Promise<v.Uri[]>{
     if(sourceUri.scheme!=='file')return []
     const workspaceRoot=v.workspace.getWorkspaceFolder(sourceUri)
@@ -153,6 +181,7 @@ export class WorkspaceRelationIndex {
     return index.parentFiles(packageRoot,rel,prop).map(file=>v.Uri.joinPath(workspaceRoot.uri,file))
   }
   private dropPackage(cacheKey:string){
+    if(this.speculative===cacheKey)this.speculative=undefined
     const entry=this.packages.get(cacheKey)
     if(!entry)return
     for(const change of entry.pending.values())if(change.timer)clearTimeout(change.timer)

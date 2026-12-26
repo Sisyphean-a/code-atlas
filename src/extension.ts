@@ -2,11 +2,12 @@ import * as v from 'vscode'
 import path from 'node:path'
 import {renderPanel,type Section,type LessonView} from './panel'
 import {chatEndpoint,chatModel,generationParams} from './model'
-import {inScope,trace,type Evidence,type TraceRole} from './agent'
+import {inScope,roleName,trace,type Evidence,type TraceRole} from './agent'
 import {typescriptTarget,traceIntent,interpolation,groupFindings,visible,type Finding,type Anchor} from './analysis'
 import {explore} from './local-explore'
 import {selectFunction,teach,type LessonTarget,type Lesson} from './lesson'
 import {createWorkspaceTools} from './workspace-tools'
+import {functionRange} from './flow-context'
 import {WorkspaceCache} from './workspace-cache'
 import {WorkspaceRelationIndex} from './workspace-index'
 import {vueSource,type VueSource} from './vue-source'
@@ -26,6 +27,33 @@ export function activate(ctx:v.ExtensionContext){
   const cache=new WorkspaceCache()
   const relationIndex=new WorkspaceRelationIndex()
   sub.push(relationIndex)
+  let warmTimer:ReturnType<typeof setTimeout>|undefined
+  let warmVersion=0
+  function scheduleWarmup(){
+    if(warmTimer)clearTimeout(warmTimer)
+    warmTimer=undefined
+    const version=++warmVersion
+    const d=v.window.activeTextEditor?.document
+    if(!d||!['vue','typescript'].includes(d.languageId)||d.uri.scheme!=='file'||v.env.remoteName||!v.workspace.isTrusted)return
+    const root=v.workspace.getWorkspaceFolder(d.uri)
+    if(!root||root.uri.scheme!=='file')return
+    const active=()=>version===warmVersion&&v.workspace.isTrusted&&v.window.activeTextEditor?.document===d
+    // 快速切换标签或连续输入时不为途经的文件建索引；预热不读取密钥、不发模型请求。
+    warmTimer=setTimeout(async()=>{
+      warmTimer=undefined
+      const start=performance.now()
+      try{
+        const count=await relationIndex.warmup(root,d.uri,active)
+        if(count!==undefined&&version===warmVersion)output.appendLine('索引预热 · '+count+' 个文件 · '+Math.round(performance.now()-start)+' ms')
+      }catch(error){
+        if(version===warmVersion)output.appendLine('索引预热失败 · '+String(error))
+      }
+    },1000)
+  }
+  sub.push(v.window.onDidChangeActiveTextEditor(scheduleWarmup),v.workspace.onDidGrantWorkspaceTrust(scheduleWarmup),{
+    dispose(){warmVersion++;if(warmTimer)clearTimeout(warmTimer)}
+  })
+  scheduleWarmup()
   let current:Entry|undefined,result:{rows:Finding[];warnings:string[];eventMatches?:IndexMatch[]}|undefined,generation=0
   const past:Entry[]=[],future:Entry[]=[],history:Entry[]=[]
   let origin:Entry|undefined
@@ -143,15 +171,15 @@ export function activate(ctx:v.ExtensionContext){
     }catch(error){if(id===generation)display(e.prop,'无法完成查询：'+String(error))}
   }
   function remember(e:Entry){if(current)past.push(current);future.length=0;history.push(e);current=e}
-  async function exploreAndTrace(e:Entry,vue?:VueSource){
+  async function exploreAndTrace(e:Entry,vue?:VueSource,started=performance.now()){
     const rows=await run(e,vue)
     if(!rows)return
-    if(e.lesson)await runModel('lesson')
-    else await v.commands.executeCommand(ns+'deepTrace')
+    await runModel(e.lesson?'lesson':'trace',started)
     return rows
   }
   function command(name:string,fn:(...args:any[])=>unknown){sub.push(v.commands.registerCommand(ns+name,fn))}
   command('explore',async (uri?:v.Uri,pos?:v.Position)=>{
+    const started=performance.now()
     const editor=v.window.activeTextEditor
     if(!editor||!['vue','typescript'].includes(editor.document.languageId)||(uri instanceof v.Uri && key(uri)!==key(editor.document.uri)))return v.window.showWarningMessage('请在 Vue 模板或 TypeScript 文件中选择符号。')
     const d=editor.document
@@ -164,20 +192,20 @@ export function activate(ctx:v.ExtensionContext){
       if(target){
         const intent=target.event.kind==='listener'?'事件来源':'事件去向'
         const e={d:d.uri,source,intent,...target}
-        remember(e);return exploreAndTrace(e)
+        remember(e);return exploreAndTrace(e,undefined,started)
       }
     }
     if(!pos&&!selection.isEmpty&&!/^[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*$/u.test(d.getText(selection))){
       const target=selectFunction(source,d.offsetAt(selection.start),d.offsetAt(selection.end),vue)
       if(!target)return v.window.showWarningMessage('请在同一个函数内选中代码，或选中完整函数。')
       const e={d:d.uri,source,prop:target.name,offset:target.offset,intent:'函数逻辑',lesson:{target}}
-      remember(e);return exploreAndTrace(e)
+      remember(e);return exploreAndTrace(e,undefined,started)
     }
     if(d.languageId==='typescript'){
       const target=pos?typescriptTarget(source,d.offsetAt(pos)):typescriptTarget(source,d.offsetAt(selection.start),d.offsetAt(selection.end))
       if(!target)return v.window.showWarningMessage('请将光标放在 TypeScript 标识符上，或完整选中一个名称。')
       const e={d:d.uri,source,...target}
-      remember(e);return exploreAndTrace(e)
+      remember(e);return exploreAndTrace(e,undefined,started)
     }
     const col=interpolation(d.lineAt(p).text,p.character)
     const range=!pos&&!selection.isEmpty&&/^[A-Za-z_$][\w$]*$/.test(d.getText(selection))
@@ -185,7 +213,7 @@ export function activate(ctx:v.ExtensionContext){
     if(!range)return v.window.showWarningMessage('请把光标放在 {{ 文案变量 }} 内，或选中变量名后重试。')
     const offset=d.offsetAt(range.start)
     const e={d:d.uri,prop:d.getText(range),offset,source,intent:traceIntent(source,offset,vue)}
-    remember(e);return exploreAndTrace(e,vue)
+    remember(e);return exploreAndTrace(e,vue,started)
   })
   command('jump',async (row:Finding,id:number)=>{
     if(!current||!result||id!==generation)return
@@ -243,7 +271,8 @@ export function activate(ctx:v.ExtensionContext){
   })
   command('showTraceLog',()=>output.show(true))
   command('deepTrace',()=>runModel('trace'))
-  async function runModel(mode:'lesson'|'adjust'|'trace'){
+  async function runModel(mode:'lesson'|'adjust'|'trace',started=performance.now()){
+    const prepared=performance.now()
     const teaching=mode!=='trace'
     const actionName=teaching?'函数讲解':'深度追踪'
     if(!v.workspace.isTrusted||v.env.remoteName)return v.window.showWarningMessage(actionName+'仅支持受信任的本地工作区。')
@@ -296,6 +325,14 @@ export function activate(ctx:v.ExtensionContext){
       output.appendLine('['+new Date().toISOString()+'] #'+runId+' '+clean)
     }
     log('开始 · '+url.host+' · '+model+' · '+(teaching?actionName:intent)+' · '+pick.row.text)
+    let last=prepared,modelMs=0,calls=0
+    const mark=(stage:string)=>{
+      const now=performance.now()
+      log('耗时 · '+stage+' '+Math.round(now-last)+' ms')
+      last=now
+    }
+    log('耗时 · 本地探索 '+Math.round(prepared-started)+' ms')
+    mark('配置、分支选择与密钥（含交互等待）')
     return v.window.withProgress({location:v.ProgressLocation.Notification,title:'Code Atlas · '+actionName,cancellable:true},async(progress,token)=>{
       const listener=token.onCancellationRequested(()=>controller.abort())
       try{
@@ -306,14 +343,21 @@ export function activate(ctx:v.ExtensionContext){
         if(pick.row===usage&&originDoc.getText()!==session.source)throw Error('源码已改变，请重新选择。')
         const params=generationParams(effort,maxTokens)
         const requestHeaders=v.workspace.getConfiguration('codeAtlas').get<Record<string,unknown>>('requestHeaders',{})
-        const ask=chatModel(url,model,apiKey,log,params,requestHeaders)
+        const request=chatModel(url,model,apiKey,log,params,requestHeaders,message=>progress.report({message}))
+        const ask:typeof request=async (...args)=>{
+          const before=performance.now()
+          calls++
+          try{return await request(...args)}finally{modelMs+=performance.now()-before}
+        }
+        mark('工作区与起点校验')
         if(teaching){
           if(!session.lesson)throw Error('未选择函数')
           if(mode==='adjust')backgrounds.set(contextKey,background)
           const answer=await teach(session.lesson.target,background,ask,signal,log)
           if(job!==controller||id!==generation||signal.aborted)return
+          mark('讲解与解析（含模型）')
           session.lesson.answer=answer
-          draw();return answer.steps.length
+          draw();mark('更新面板');return answer.steps.length
         }
         const start=workspace.snippet(originDoc,pick.row.offset)
         const column=originDoc.positionAt(pick.row.offset).character
@@ -338,7 +382,9 @@ export function activate(ctx:v.ExtensionContext){
         }else if(handlerRow){
           const handlerDoc=await doc(handlerRow.uri)
           const handlerLine=handlerDoc.positionAt(handlerRow.offset).line+1
-          const evidence=workspace.rangeSnippet(handlerDoc,Math.max(1,handlerLine-1),Math.min(handlerDoc.lineCount,handlerLine+55))
+          const range=functionRange(handlerDoc.fileName,handlerDoc.getText(),selected)
+          const last=range?.start===handlerLine?range.end:handlerLine+55
+          const evidence=workspace.rangeSnippet(handlerDoc,Math.max(1,handlerLine-1),Math.min(handlerDoc.lineCount,handlerLine+55,last))
           extras.push(evidence)
           log('预取事件处理函数 '+(evidence.path??'')+':'+handlerLine)
         }else if(!session.event&&focus&&start.path){
@@ -350,41 +396,64 @@ export function activate(ctx:v.ExtensionContext){
             log('预取定义失败 '+String(error))
           }
         }
+        mark('定义与源码预取')
         const indexed:Evidence[]=[]
+        const sources=new Map<string,v.TextDocument>()
+        async function source(rel:string){
+          signal.throwIfAborted()
+          const existing=sources.get(rel)
+          if(existing)return existing
+          const uri=v.Uri.file(path.resolve(workspace.rootPath,rel))
+          if(!await workspace.allowed(uri))return
+          const file=await doc(key(uri))
+          sources.set(rel,file)
+          return file
+        }
         try{
           const matches=eventMatches??await relationIndex.lookup(root,v.Uri.parse(pick.row.uri),start.line,focus?.symbol??pick.row.text,session.event)
-          const seenLines=new Set<string>()
+          const listeners:Finding[]=[]
           for(const match of matches){
             if(match.path===start.path&&match.line===start.line)continue
-            const uri=v.Uri.file(path.resolve(workspace.rootPath,match.path))
-            if(!await workspace.allowed(uri))continue
-            const file=await doc(key(uri))
-            if(match.line<1||match.line>file.lineCount)continue
-            const lineKey=key(uri)+':'+match.line
-            if(seenLines.has(lineKey))continue
-            seenLines.add(lineKey)
+            const file=await source(match.path)
+            if(!file||match.line<1||match.line>file.lineCount)continue
+            // 只提前展示索引已核实的直接监听；调用候选不当作执行顺序。
+            if(intent==='执行流程'&&match.listener){
+              const uri=key(file.uri),offset=file.offsetAt(new v.Position(match.line-1,match.column))
+              if(!sourceRows.some(r=>r.uri===uri&&r.offset===offset))listeners.push({uri,offset,text:'父组件'+match.label,kind:'path'})
+            }
             indexed.push(workspace.rangeSnippet(file,Math.max(1,match.line-2),Math.min(file.lineCount,match.line+8)))
             if(indexed.length>=6)break
           }
+          if(job!==controller||id!==generation||signal.aborted)return
+          if(listeners.length){
+            sourceRows.push(...listeners)
+            draw()
+            log('本地父监听预览 · '+listeners.length+' 处 · 入口起 '+Math.round(performance.now()-started)+' ms')
+          }
           if(matches.length)log('关系索引 '+matches.length+' 处候选 → 预取 '+indexed.length+' 处')
+          if(intent==='执行流程'||intent==='事件去向'){
+            const flow=await relationIndex.listenerContext(root,originDoc.uri,matches,async rel=>(await source(rel))?.getText())
+            for(const {path:rel,lines} of flow){
+              const file=sources.get(rel)!
+              const evidence=workspace.rangeSnippet(file,lines[0],lines[0])
+              evidence.snippet=lines.map(n=>n+': '+file.lineAt(n-1).text.slice(0,300)).join('\n')
+              indexed.push(evidence)
+              log('预取调用关系 '+rel+' · '+lines.length+' 行')
+            }
+          }
         }catch(error){
+          signal.throwIfAborted()
           log('关系索引预取失败 '+String(error))
         }
+        mark('关系索引与片段预取')
         const docs=await workspace.discoverDocs(v.Uri.parse(pick.row.uri))
         if(docs.length)log('业务文档 '+docs.join('、'))
-        const docEvidence=await workspace.preloadDocs(docs,[start.path??'',focus?.symbol??'',intent])
+        const docEvidence=await workspace.preloadDocs(docs,[start.path??'',focus?.symbol??'',intent,...sources.keys()])
         if(docEvidence.length)log('预加载业务文档 '+docEvidence.map(e=>e.path).join('、'))
+        mark('业务文档发现与预加载')
         log('生成参数 '+JSON.stringify(params))
-        const mergedExtras:Evidence[]=[]
-        const seenExtras=new Set<string>()
-        for(const evidence of [...extras,...indexed]){
-          const id=evidence.uri+':'+evidence.line
-          if(seenExtras.has(id))continue
-          seenExtras.add(id)
-          mergedExtras.push(evidence)
-        }
-        const answer=await trace(start,workspace.tools,ask,signal,branch,focus,log,docs,[...mergedExtras,...docEvidence])
-        log('完成 · '+answer.steps.length+' 步'+(answer.gap?' · 断点：'+answer.gap:''))
+        const answer=await trace(start,workspace.tools,ask,signal,branch,focus,log,docs,[...extras,...indexed,...docEvidence])
+        mark('追踪与证据核对（含模型和工具）')
         if(job!==controller||id!==generation||signal.aborted)return
         const steps=await Promise.all(answer.steps.map(async ({uri,line,text,role})=>{
           const file=await doc(uri)
@@ -393,12 +462,22 @@ export function activate(ctx:v.ExtensionContext){
         }))
         if(job!==controller||id!==generation||signal.aborted)return
         inferred=steps;gap=answer.gap;conclusion=answer.summary
-        draw();return answer.steps.length
+        draw();mark('整理结果与更新面板')
+        const details=answer.steps.map(({path:rel,uri,line,text,role},index)=>{
+          const location=rel??workspace.relPath(v.Uri.parse(uri))
+          return String(index+1).padStart(2,'0')+' ['+(role?roleName(role):'位置')+'] '+location+':'+line+' · '+text.replace(/\s+/g,' ')
+        })
+        log(['完成 · '+answer.steps.length+' 步'+(answer.gap?' · 断点：'+answer.gap.replace(/\s+/g,' '):''),...details].join('\n'))
+        return answer.steps.length
       }catch(e){
         const reason=String(signal.aborted?signal.reason:e)
         log('结束 · '+reason)
         if(job===controller&&!token.isCancellationRequested)void v.window.showWarningMessage(actionName+'未完成，已有结果已保留：'+reason,'查看追踪日志').then(action=>{if(action)output.show(true)})
-      }finally{listener.dispose();if(job===controller)job=undefined}
+      }finally{
+        listener.dispose();if(job===controller)job=undefined
+        const total=performance.now()-started
+        log('耗时汇总 · 总计 '+Math.round(total)+' ms · 模型调用 '+calls+' 次（含网络与内部重试）'+Math.round(modelMs)+' ms · 其余 '+Math.round(total-modelMs)+' ms')
+      }
     })
   }
   function resultSources(){
@@ -428,6 +507,7 @@ export function activate(ctx:v.ExtensionContext){
   const watcher=v.workspace.createFileSystemWatcher('**/*.{ts,tsx,js,jsx,vue,json,md}')
   sub.push(watcher,watcher.onDidCreate(changed('create')),watcher.onDidChange(changed('change')),watcher.onDidDelete(changed('delete')),v.workspace.onDidChangeTextDocument(e=>{
     if(!e.contentChanges.length||!v.workspace.getWorkspaceFolder(e.document.uri))return
+    if(warmTimer&&e.document===v.window.activeTextEditor?.document)scheduleWarmup()
     const language=e.document.languageId
     if(language==='markdown'){
       cache.clear('docs');invalidate(e.document.uri)

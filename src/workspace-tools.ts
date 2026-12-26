@@ -4,6 +4,7 @@ import {inScope,inDocScope,symbolColumn,type Evidence,type AgentTools} from './a
 import {searchWithRipgrep} from './file-search'
 import {WorkspaceCache} from './workspace-cache'
 import {key,symbolPreview} from './vscode-api'
+import {functionRange} from './flow-context'
 
 export type WorkspaceToolsHost = {
   root:v.WorkspaceFolder
@@ -168,7 +169,7 @@ export function createWorkspaceTools({root,signal,log,progress,cache}:WorkspaceT
         })
         const lines=text.split(/\r?\n/)
         const limit=Math.min(rel.includes('/requirements/contexts/')?8000:6000,remaining)
-        const excerpt=rel.includes('/requirements/contexts/')&&text.length<=limit?fullDoc(lines,limit):selectedDoc(lines,keywords,limit)
+        const excerpt=keywords.length&&lines.some(line=>/^#{1,6}\s+/.test(line))?selectedDoc(lines,keywords,limit):fullDoc(lines,limit)
         if(excerpt.text){
           const uri=v.Uri.file(path.resolve(rootPath,rel))
           result.push({uri:key(uri),path:rel,offset:0,line:1,snippet:excerpt.text})
@@ -297,8 +298,17 @@ export function createWorkspaceTools({root,signal,log,progress,cache}:WorkspaceT
       log('搜索 '+query+(prefix?' · '+prefix:'')+'（内置）→ '+detailed.length+' 处'+(truncated?'（已截断）':''))
       return {hits:detailed,truncated}
     },
-    async read(filePath,startLine,endLine){
-      const {d}=await openTool(filePath)
+    async read(filePath,startLine,endLine,symbol){
+      const {d,rel}=await openTool(filePath)
+      let more=''
+      if(symbol){
+        if(rel.endsWith('.md'))throw Error('业务文档请按行读取')
+        const range=functionRange(rel,d.getText(),symbol)
+        if(!range)throw Error('未找到唯一的函数实现，请用 search 或按行读取')
+        startLine=range.start
+        endLine=Math.min(range.end,range.start+119)
+        if(endLine<range.end)more='\n该函数剩余范围 '+(endLine+1)+'-'+range.end+'，可按行继续读取。'
+      }
       const start=startLine===undefined?1:startLine
       if(!Number.isInteger(start)||start<1||start>d.lineCount)throw Error('startLine 超出文件范围（1-'+d.lineCount+'）')
       let end=endLine===undefined?Math.min(d.lineCount,start+79):endLine
@@ -307,6 +317,7 @@ export function createWorkspaceTools({root,signal,log,progress,cache}:WorkspaceT
       if(end-start+1>120)throw Error('一次最多读取 120 行，请缩小范围')
       progress.report({message:'读取：'+relPath(d.uri)+':'+start+'-'+end})
       const evidence=rangeSnippet(d,start,end)
+      evidence.snippet+=more
       log('读取 '+evidence.path+':'+start+'-'+end)
       return evidence
     },

@@ -13,7 +13,8 @@ const excluded=['node_modules','dist','build','coverage','.git','.tmp'].flatMap(
 export function searchWithRipgrep(rootPath:string,query:string,prefix:string, signal:AbortSignal):Promise<RgSearchResult|undefined>{
   if(rgUnavailable)return Promise.resolve(undefined)
   return new Promise((resolve,reject)=>{
-    const args=['--no-heading','--line-number','--color','never','--no-ignore','--ignore-case','--fixed-strings',...sourceGlobs.flatMap(g=>['--glob',g]),...excluded,'--',query,prefix||'.']
+    // Rule: 强制输出文件名，rg 在只搜索单个文件时默认省略文件名会导致前缀解析漏掉命中。
+    const args=['--with-filename','--no-heading','--line-number','--color','never','--no-ignore','--ignore-case','--fixed-strings',...sourceGlobs.flatMap(g=>['--glob',g]),...excluded,'--',query,prefix||'.']
     let child:ReturnType<typeof spawn>
     try{child=spawn('rg',args,{cwd:rootPath,windowsHide:true,stdio:['ignore','pipe','pipe']})}catch{resolve(undefined);return}
     let settled=false,buffer='',hits:RgSearchResult['hits']=[],truncated=false
