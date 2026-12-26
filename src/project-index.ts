@@ -375,9 +375,50 @@ export class ProjectRelationIndex {
     return result
   }
 
+  // computed 内部读取 props 时，只沿唯一、已解析的静态传入继续；多处使用留给用户选分支。
+  propSource(packageRoot:string,childPath:string,prop:string){
+    let result:{path:string;expression:string;line:number}|undefined
+    const key=camel(prop)
+    for(const file of this.parents.get(packageRoot)?.get(key)??[]){
+      if(file.path===childPath)continue
+      const imports=[...file.parentBindings.get(key)!].map(imp=>({...imp,targetPath:this.importPath(packageRoot,file.path,imp.specifier)}))
+      if(!imports.some(i=>i.targetPath===childPath))continue
+      for(const usage of file.templateUsages){
+        if(resolveComponentTarget(usage.tag,imports)!==childPath)continue
+        for(const {name,expression,line} of usage.props){
+          if(camel(name)!==key)continue
+          if(result||!/^[\w$]+(?:\.[\w$]+)*$/.test(expression))return
+          result={path:file.path,expression,line}
+        }
+      }
+    }
+    return result
+  }
+
   importPath(packageRoot:string,from:string,specifier:string){
     const files=this.packages.get(packageRoot)
     if(files?.has(from))return resolveSpecifier(packageRoot,from,specifier,files,this.mappings.get(packageRoot))
+  }
+
+  // 同一父组件可能把第二次确认接到同一对象的另一个方法。只作候选，不算作原组件的直接监听。
+  companionEvents(packageRoot:string,match:IndexMatch){
+    const files=this.packages.get(packageRoot),file=files?.get(match.path)
+    const receiver=(expression:string)=>expression.trim().match(/^([\w$]+)\.[\w$]+$/)?.[1]
+    const owner=match.listener&&receiver(match.listener)
+    if(!files||!file||!owner)return []
+    const source=file.templateUsages.flatMap(u=>u.events).find(e=>e.line===match.line&&e.column===match.column&&e.expression.trim()===match.listener)
+    if(!source)return []
+    const imports=file.imports.map(imp=>({...imp,targetPath:this.importPath(packageRoot,file.path,imp.specifier)}))
+    const hits:{listenerLine:number;path:string;line:number}[]=[]
+    for(const usage of file.templateUsages)for(const event of usage.events){
+      if(event.name!==source.name||event.expression.trim()===match.listener||receiver(event.expression)!==owner)continue
+      const path=resolveComponentTarget(usage.tag,imports)
+      if(!path)continue
+      for(const site of files.get(path)?.emits??[]){
+        if(site.kind==='emit'&&camel(site.name)===camel(event.name))hits.push({listenerLine:event.line,path,line:site.line})
+      }
+    }
+    return hits
   }
 
   lookup(packageRoot:string,input:IndexLookup):IndexMatch[]{

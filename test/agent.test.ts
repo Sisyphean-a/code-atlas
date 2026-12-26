@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import {createServer} from 'node:http'
 import {once} from 'node:events'
 import path from 'node:path'
-import {inScope,inDocScope,trace,symbolColumn,type Evidence,type AgentTools} from '../src/agent'
+import {continuationLines,inScope,inDocScope,trace,symbolColumn,type Evidence,type AgentTools} from '../src/agent'
 import {chatEndpoint,chatModel,generationParams} from '../src/model'
 import {traceIntent,handlerInfo,returnedHandler} from '../src/analysis'
 
@@ -133,6 +133,81 @@ test('同一行的预览值和采集事件分别追踪，只有转交不算执�
   assert.equal(effect.steps[0].role,'effect')
 })
 
+test('节点深入沿每层选中的路径继承证据，保留公共、嵌套和注入位置，排除兄弟专属文件',()=>{
+  const first={uri:'home',line:10,branch:['多选']}
+  const next={uri:'confirm',line:7,branch:['确认']}
+  const result=continuationLines([
+    {chosen:first,steps:[{uri:'index',line:5},first,{uri:'single',line:3,branch:['单选']},{uri:'batch',line:40,branch:['多选','确认']}]},
+    {chosen:next,steps:[next,{uri:'cancel',line:11,branch:['取消']}]}
+  ],new Map([['single',new Set([2,3])],['injection',new Set([80])],['batch',new Set(Array.from({length:200},(_,i)=>i+100))]]))
+  for(const [file,line] of [['home',10],['index',5],['confirm',7],['batch',40],['injection',80]] as const)assert.ok(result.get(file)?.has(line))
+  assert.ok(!result.has('single')&&!result.has('cancel'))
+  assert.ok(result.get('batch')!.size<=120)
+})
+
+test('紧凑步骤核对文件和条件编号；仅纠正 gap 后仍保留完整的嵌套路径',async()=>{
+  const branches=[['多选'],['多选','确认']]
+  const actions=[
+    {steps:[[1,8,'effect',3,'错误分支']],branches,gap:''},
+    {steps:[[2,8,'effect',1,'错误文件']],branches,gap:''},
+    {summary:'多选确认后提交',branches,steps:[[1,6,'condition',0,'校验'],[1,8,'effect',1,'弹窗'],['src/batch.ts',15,'request',2,'提交']],gap:[]},
+    {gap:'服务端未知'}
+  ]
+  let calls=0
+  const answer=await trace(start,workspace(),async messages=>{
+    if(calls)assert.ok(JSON.parse(messages.at(-1)!.content).feedback)
+    assert.ok(calls<actions.length)
+    return JSON.stringify({action:'finish',...actions[calls++]})
+  },new AbortController().signal)
+  assert.equal(answer.gap,'服务端未知')
+  assert.equal(answer.summary,'多选确认后提交')
+  assert.deepEqual(answer.steps.map(s=>[s.path,s.line,s.role,s.branch]),[
+    [start.path,6,'condition',undefined],[start.path,8,'effect',['多选']],['src/batch.ts',15,'request',['多选','确认']]
+  ])
+})
+
+test('长读取可借用空闲段，但同轮多个文件总计不超过四段',async()=>{
+  const reads:number[]=[]
+  const tools=workspace({read:async(path,line,_end,_name,blocks)=>{
+    reads.push(blocks!)
+    return {...start,path,line:line??1}
+  }})
+  const query={action:'read',path:'src/big.ts',startLine:70,endLine:520}
+  const actions=[query,{actions:[query,{...query,path:'src/other.ts'}]},{action:'finish',steps:[],gap:'外部接口'}]
+  await trace(start,tools,async()=>{assert.ok(actions.length);return JSON.stringify(actions.shift())},new AbortController().signal)
+  assert.equal(reads[0],4)
+  assert.equal(reads[1]+reads[2],4)
+  assert.ok(reads[2]>=1)
+})
+
+test('同一行的不同条件分别保留源码入口，嵌套分支不替代公共步骤',async()=>{
+  const answer=await trace(start,workspace(),async()=>JSON.stringify({action:'finish',steps:[
+    {file:1,line:6,text:'校验条件',kind:'condition'},
+    {file:1,line:7,text:'提交',kind:'request',branch:['已登录',' 通过 ']},
+    {file:1,line:7,text:'拒绝',kind:'effect',branch:['已登录','拒绝']},
+    {file:1,line:10,text:'去登录',kind:'effect',branch:'未登录'}
+  ],gap:''}),new AbortController().signal,undefined,{symbol:'save',intent:'执行流程',column:1})
+  assert.deepEqual(answer.steps.map(s=>[s.line,s.branch]),[[6,undefined],[7,['已登录','通过']],[7,['已登录','拒绝']],[10,['未登录']]])
+})
+
+test('无效分支结构不能打平为串行结果，修正后仍需核对真实源码位置',async()=>{
+  let round=0
+  const answer=await trace(start,workspace({resolve:async(path,line)=>{
+    if(line===999)throw Error('位置无效')
+    return {...start,path,line}
+  }}),async messages=>{
+    const {feedback}=JSON.parse(messages.at(-1)!.content)
+    if(++round===2)assert.match(feedback,/branch/)
+    if(round===3)assert.match(feedback,/位置无效/)
+    assert.ok(round<=3)
+    const step={file:1,line:round===2?999:8,text:'校验失败',kind:'effect',branch:round===1?['非法',{}]:['失败']}
+    return JSON.stringify({action:'finish',steps:[step],gap:''})
+  },new AbortController().signal)
+  assert.equal(round,3)
+  assert.equal(answer.steps[0].line,8)
+  assert.deepEqual(answer.steps[0].branch,['失败'])
+})
+
 test('已核实的分支步骤不因缺少 gap 重写，仍明确标记未报告断点状态',async()=>{
   const second={...start,path:'src/other.ts',uri:'file:///demo/src/other.ts',snippet:'5: submit()'}
   for(const gap of [undefined,null]){
@@ -210,12 +285,13 @@ test('AI 可按需搜索、读取并查询定义，最终步骤核对真实源�
       return JSON.stringify({action:'search',query:'displayAmountText',path:'src'})
     }
     if(round===2){
-      assert.deepEqual(request.hits,[{path:'src/Card.vue',line:22,text:'props.product.amountText'}])
-      return JSON.stringify({action:'read',path:'src/Card.vue',startLine:18,endLine:30})
+      assert.deepEqual(request.hits,[{file:2,path:'src/Card.vue',line:22,text:'props.product.amountText'}])
+      return JSON.stringify({action:'read',file:request.hits[0].file,startLine:18,endLine:30})
     }
     if(round===3){
       assert.deepEqual(request.context.map((e:{path:string})=>e.path),['src/Card.vue'])
-      return JSON.stringify({action:'definition',path:'src/Card.vue',line:22,symbol:'props.product.amountText'})
+      assert.equal(request.context[0].file,2)
+      return JSON.stringify({action:'definition',file:2,line:22,symbol:'props.product.amountText'})
     }
     if(round===4){
       assert.deepEqual(request.context.map((e:{path:string})=>e.path),['src/Api.ts'])
@@ -227,6 +303,52 @@ test('AI 可按需搜索、读取并查询定义，最终步骤核对真实源�
   assert.equal(answer.summary,'金额来自接口数据转换')
   assert.equal(answer.steps[0].path,'src/Api.ts')
   assert.ok(!payloads.join('').includes('file://'))
+})
+
+test('互斥动作错放到同一分支时只纠正路径，错误编号仍会再次核验',async()=>{
+  const file={...start,line:6,snippet:'6: if (size===1) one()\n7: else many()',forks:[[6,7] as [number,number]]}
+  const steps=[[1,5,'condition',0,'校验'],[1,6,'call',1,'单个'],[1,7,'effect',1,'多个']]
+  const branches=[['单个'],['多个']]
+  const actions=[{steps,branches,summary:'数量决定去向',gap:''},{routes:[0,1,8],branches},{routes:[0,1,2],branches}]
+  const answer=await trace(start,workspace(),async messages=>{
+    const request=JSON.parse(messages.at(-1)!.content)
+    if(actions.length===3)assert.deepEqual(request.facts,[{file:1,forks:[[6,7]]}])
+    else assert.match(request.feedback,/互斥分支.*routes/)
+    assert.ok(actions.length)
+    return JSON.stringify({action:'finish',...actions.shift()})
+  },new AbortController().signal,undefined,undefined,undefined,undefined,[file])
+  assert.equal(answer.summary,'数量决定去向')
+  assert.deepEqual(answer.steps.map(s=>[s.line,s.branch]),[[5,undefined],[6,['单个']],[7,['多个']]])
+})
+
+test('搜索文件编号可局部修正，不能绕过真实位置核验，已有分支和断点保持不变',async()=>{
+  const replies=[{action:'search',query:'run'},{action:'finish',branches:[['多选']],summary:'提交',steps:[[1,5,'condition',0,'检查'],[99,18,'request',1,'发起']],gap:'外部接口'},{action:'finish',file:2}]
+  const result=await trace(start,workspace({search:async()=>({hits:[{path:'src/other.ts',line:18,text:'run()'}],truncated:false})}),async messages=>{
+    const request=JSON.parse(messages.at(-1)!.content)
+    if(replies.length===2)assert.equal(request.hits[0].file,2)
+    if(replies.length===1)assert.match(request.feedback,/文件编号无效.*只需回复/)
+    assert.ok(replies.length)
+    return JSON.stringify(replies.shift())
+  },new AbortController().signal)
+  assert.equal(result.summary,'提交');assert.equal(result.gap,'外部接口')
+  assert.deepEqual(result.steps.map(s=>[s.path,s.line,s.branch]),[[start.path,5,undefined],['src/other.ts',18,['多选']]])
+})
+
+test('inspect 只补齐与起点一致的缺失位置，不把另一个文件的同名符号定位到起点',async()=>{
+  const calls:unknown[]=[]
+  const actions=[{action:'inspect',symbol:'label'},{action:'inspect',path:'src/else.vue',symbol:'label'},{action:'finish',steps:[],gap:'无下游'}]
+  await trace(start,workspace({inspect:async args=>{calls.push(args);return []}}),async messages=>{
+    if(actions.length===1)assert.match(JSON.parse(messages.at(-1)!.content).feedback,/inspect 需要/)
+    assert.ok(actions.length)
+    return JSON.stringify(actions.shift())
+  },new AbortController().signal,undefined,{symbol:'label',intent:'数据来源',column:1})
+  assert.deepEqual(calls,[{path:start.path,line:5,symbol:'label'}])
+})
+
+test('节点深入只去掉来路中已讲过的前缀，保留当前节点和真实下游',async()=>{
+  const upstream=[{path:start.path!,line:2}]
+  const result=await trace(start,workspace(),async()=>JSON.stringify({action:'finish',steps:[[1,2,'call',0,'已讲过'],[1,5,'call',0,'当前节点'],[1,6,'effect',0,'真正结果']],gap:''}),new AbortController().signal,undefined,{node:{text:'当前节点'},intent:'执行流程',via:upstream,upstream})
+  assert.deepEqual(result.steps.map(s=>s.line),[5,6])
 })
 
 test('首轮带入本地预取内容，批量查询在同一轮返回',async()=>{

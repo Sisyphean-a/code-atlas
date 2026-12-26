@@ -8,7 +8,7 @@ export interface Section {
   conclusion?:string
   title:string
   expanded:boolean
-  entries:{row:Finding; label:string; location:string; role?:TraceRole}[]
+  entries:{row:Finding; label:string; location:string; role?:TraceRole; branch?:string[]; visited?:boolean}[]
   inferred?:boolean
 }
 
@@ -53,30 +53,71 @@ function lessonBody({target,answer,uri,file}:LessonView,targets:Finding[]){
     (questions?'<h2>语法与难点</h2>'+questions:'')+detail('举个例子',answer.example)
 }
 
-export function renderPanel(title:string,notice:string,gap:string,sections:Section[],revision:number,lesson?:LessonView){
+export type Trail={parents:string[];origin:{row:Finding;location:string;branch?:string[]}}
+
+// 分组只使用模型明确标注的路径。公共步骤是汇合点，不能将其前后同名的分支拼到一起。
+function branchList(entries:Section['entries'],rows:string[]){
+  type Group={label:string;items:(Group|string)[];open:Map<string,Group>;count:number}
+  const group=(label:string):Group=>({label,items:[],open:new Map(),count:0})
+  const root=group('')
+  entries.forEach(({branch},i)=>{
+    let parent=root
+    for(const label of branch??[]){
+      let child=parent.open.get(label)
+      if(!child){
+        child=group(label)
+        parent.open.set(label,child)
+        parent.items.push(child)
+      }
+      child.count++
+      parent=child
+    }
+    parent.open.clear()
+    parent.items.push(rows[i])
+  })
+  const html:string[]=[],stack=root.items.slice().reverse()
+  while(stack.length){
+    const item=stack.pop()!
+    if(typeof item==='string'){html.push(item);continue}
+    html.push('<li class="fork"><details open><summary>'+escape(item.label)+'<span class="count">'+item.count+'</span></summary><ol>')
+    stack.push('</ol></details></li>',...item.items.reverse())
+  }
+  return html.join('')
+}
+
+export function renderPanel(title:string,notice:string,gap:string,sections:Section[],revision:number,lesson?:LessonView,trail?:Trail){
   const nonce=randomBytes(16).toString('hex')
   const targets:Finding[]=[]
+  const navigation=trail?'<nav aria-label="探索路径">'+trail.parents.map((text,i)=>
+    '<button type="button" data-level="'+i+'" title="返回：'+escape(text)+'">'+escape(text)+'</button>').join('<span>›</span>')+'</nav>':''
+  const origin=trail?'<div class="origin">'+escape(trail.origin.branch?.join(' › ')??'')+
+    '<button type="button" data-id="'+(targets.push(trail.origin.row)-1)+'">'+escape(trail.origin.location)+'</button></div>':''
   const groups=sections.map(section=>{
-    const body=section.entries.map(({row,label,location,role},i)=>{
+    const rows=section.entries.map(({row,label,location,role,visited},i)=>{
       const id=targets.push(row)-1
       const guards=row.guards?.length?'<details class="more"><summary>取值条件</summary><code>'+row.guards.map(escape).join('<br>')+'</code></details>':''
       const content=section.inferred?explanation(label):escape(label)
       const number=section.inferred?'<span class="number">'+(role?roleName(role):i+1)+'</span>':''
-      return '<li>'+number+'<div class="body"><div class="copy">'+content+'</div>'+guards+
-        '<button type="button" data-id="'+id+'">'+escape(location)+'</button></div></li>'
-    }).join('')
+      const drill=section.inferred?'<button type="button" class="drill" data-drill="'+id+'" aria-label="'+(visited?'查看已追踪结果':'继续追踪')+'：'+escape(label)+'">'+(visited?'查看结果':'继续追踪')+'</button>':''
+      return '<li class="step">'+number+'<div class="body"><div class="copy">'+content+'</div>'+guards+
+        '<div class="actions"><button type="button" data-id="'+id+'">'+escape(location)+'</button>'+drill+'</div></div></li>'
+    })
+    const body=section.inferred?branchList(section.entries,rows):rows.join('')
     return '<details class="section" '+(section.expanded?'open':'')+'><summary>'+escape(section.title)+
       '<span class="count">'+section.entries.length+'</span></summary><ol'+(section.inferred?' class="flow"':'')+'>'+body+'</ol></details>'
   }).join('')
   const html='<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'+
     '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'nonce-'+nonce+'\'; script-src \'nonce-'+nonce+'\'; base-uri \'none\'; form-action \'none\'">'+
     '<style nonce="'+nonce+'">'+css+'</style></head><body>'+
-    (lesson?'<main class="lesson">'+lessonBody(lesson,targets)+'</main>':title?'<h1>'+escape(title)+'</h1>':'')+
+    navigation+(lesson?'<main class="lesson">'+lessonBody(lesson,targets)+'</main>':title?'<h1>'+escape(title)+'</h1>':'')+origin+
     (sections[0]?.inferred?'<div class="lead"><small>AI 推断</small>'+escape(sections[0].conclusion||'')+'</div>':'')+
     groups+
     (gap?'<details class="gap" '+(sections[0]?.inferred?'':'open')+'><summary>尚未确认</summary><div>'+escape(gap)+'</div></details>':'')+
     (notice&&!lesson?(sections[0]?.inferred?'<details class="notice"><summary>本地分析提示</summary>'+escape(notice)+'</details>':'<div class="notice" role="status">'+escape(notice)+'</div>'):'')+
-    '<script nonce="'+nonce+'">const api=acquireVsCodeApi();document.addEventListener("click",e=>{if(e.target.id==="adjust")api.postMessage({revision:'+revision+',adjust:true});const button=e.target.closest("button[data-id]");if(button)api.postMessage({revision:'+revision+',id:Number(button.dataset.id)})})</script></body></html>'
+    '<script nonce="'+nonce+'">const api=acquireVsCodeApi(),send=data=>api.postMessage({revision:'+revision+',...data});'+
+    'document.addEventListener("click",e=>{const button=e.target.closest("button");if(!button)return;const {id,drill,level}=button.dataset;'+
+    'if(button.id==="adjust")send({adjust:true});else if(level!==undefined)send({level:Number(level)});'+
+    'else if(drill!==undefined)send({drill:true,id:Number(drill)});else if(id!==undefined)send({id:Number(id)})})</script></body></html>'
   return {html,targets}
 }
 
@@ -93,7 +134,11 @@ const css=[
   '.lesson pre{margin:6px 0 14px;padding:9px 10px;white-space:pre-wrap;line-height:1.55;background:var(--vscode-textCodeBlock-background,rgba(128,128,128,.12));border-radius:4px}',
   '.lead{margin:4px 0 14px;line-height:1.65;user-select:text}.lead small{display:block;color:var(--vscode-descriptionForeground);font-size:.9em;margin-bottom:3px}',
   '.flow li{position:relative;border:0;padding:4px 0 12px}.flow .number{width:2.6em;flex:none;font-size:.9em;line-height:1.75;color:var(--vscode-descriptionForeground)}',
-  '.flow li:not(:last-child)::after{content:"↓";position:absolute;left:0;width:2.34em;text-align:center;top:1.9em;color:var(--vscode-descriptionForeground)}',
+  '.flow .step+.step::before{content:"↓";position:absolute;left:0;width:2.34em;text-align:center;top:-1.1em;color:var(--vscode-descriptionForeground)}',
+  '.flow .fork{display:block;padding:0 0 7px}.fork summary{padding:5px 0;color:var(--vscode-foreground)}.fork summary::marker{color:var(--vscode-textLink-foreground)}',
+  '.fork ol{border-left:2px solid var(--vscode-tree-indentGuidesStroke,rgba(128,128,128,.35));padding-left:9px;margin:1px 0 0 3px}',
+  '.actions,nav,.origin{display:flex;align-items:baseline;gap:0 10px;flex-wrap:wrap}.flow .drill,nav button{font-family:inherit}.flow .drill{white-space:nowrap;color:var(--vscode-descriptionForeground)}',
+  'nav,.origin{font-size:.92em;color:var(--vscode-descriptionForeground)}nav{margin-top:8px}nav button{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin:0}nav button:first-child::before{content:"← "}.origin button{margin:0}',
   '.flow button{font-size:.92em;margin:0;padding:1px 0}.flow .copy{font-weight:500}.gap summary,.notice summary{font-weight:400}',
   '*{box-sizing:border-box;overflow-wrap:anywhere}',
   'body{margin:0;padding:0 12px 16px;color:var(--vscode-foreground);font:var(--vscode-font-size,13px)/1.55 var(--vscode-font-family,sans-serif)}',

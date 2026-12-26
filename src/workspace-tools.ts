@@ -1,6 +1,6 @@
 import * as v from 'vscode'
 import path from 'node:path'
-import {inScope,inDocScope,symbolColumn,type Evidence,type AgentTools} from './agent'
+import {inScope,inDocScope,symbolColumn,readBlockLines,type Evidence,type AgentTools} from './agent'
 import {searchWithRipgrep} from './file-search'
 import {WorkspaceCache} from './workspace-cache'
 import {key,symbolPreview} from './vscode-api'
@@ -298,27 +298,25 @@ export function createWorkspaceTools({root,signal,log,progress,cache}:WorkspaceT
       log('搜索 '+query+(prefix?' · '+prefix:'')+'（内置）→ '+detailed.length+' 处'+(truncated?'（已截断）':''))
       return {hits:detailed,truncated}
     },
-    async read(filePath,startLine,endLine,symbol){
+    async read(filePath,startLine,endLine,symbol,blocks=1){
       const {d,rel}=await openTool(filePath)
-      let more=''
       if(symbol){
         if(rel.endsWith('.md'))throw Error('业务文档请按行读取')
         const range=functionRange(rel,d.getText(),symbol)
         if(!range)throw Error('未找到唯一的函数实现，请用 search 或按行读取')
         startLine=range.start
-        endLine=Math.min(range.end,range.start+119)
-        if(endLine<range.end)more='\n该函数剩余范围 '+(endLine+1)+'-'+range.end+'，可按行继续读取。'
+        endLine=range.end
       }
       const start=startLine===undefined?1:startLine
       if(!Number.isInteger(start)||start<1||start>d.lineCount)throw Error('startLine 超出文件范围（1-'+d.lineCount+'）')
-      let end=endLine===undefined?Math.min(d.lineCount,start+79):endLine
-      if(!Number.isInteger(end)||end<start)throw Error('endLine 必须大于等于 startLine')
-      end=Math.min(end,d.lineCount)
-      if(end-start+1>120)throw Error('一次最多读取 120 行，请缩小范围')
-      progress.report({message:'读取：'+relPath(d.uri)+':'+start+'-'+end})
+      const requested=endLine??start+79
+      if(!Number.isInteger(requested)||requested<start)throw Error('endLine 必须大于等于 startLine')
+      const last=Math.min(requested,d.lineCount)
+      const end=Math.min(last,start+blocks*readBlockLines-1)
+      progress.report({message:'读取：'+rel+':'+start+'-'+end})
       const evidence=rangeSnippet(d,start,end)
-      evidence.snippet+=more
-      log('读取 '+evidence.path+':'+start+'-'+end)
+      if(end<last)evidence.snippet+='\n本轮尚未提供 '+(end+1)+'-'+last+' 行，必要时按行继续读取。'
+      log('读取 '+rel+':'+start+'-'+end+(end<last?' · 剩余 '+(end+1)+'-'+last:''))
       return evidence
     },
     async definition(input){return lookupTool('definition',input)},

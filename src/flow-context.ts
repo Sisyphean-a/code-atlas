@@ -37,6 +37,9 @@ export function functionRange(path:string,text:string,name:string){
 export async function flowContext(listeners:{path:string;expression:string}[],resolve:(from:string,specifier:string)=>string|undefined,read:(path:string)=>Promise<string|undefined>){
   const scripts=new Map<string,Script|undefined>()
   const selected=new Map<Script,Set<number>>()
+  const supporting=new Map<Script,Set<number>>()
+  const functions=new Map<Script,Map<number,string>>()
+  const forks=new Map<Script,[number,number][]>()
   const visited=new Set<string>()
   async function load(path:string){
     if(!scripts.has(path)){
@@ -55,13 +58,59 @@ export async function flowContext(listeners:{path:string;expression:string}[],re
       for(let i=start;i<=end;i++)rows.add(i)
       return
     }
-    // 长函数先给入口、守卫与异步调用位置，不用前半段挤掉末尾的请求。
+    // 优先保留分支、请求和路由目标，避免前面的进度通知等普通调用耗尽行数预算。
     rows.add(start);rows.add(end)
+    const other=supporting.get(s)??new Set<number>()
+    supporting.set(s,other)
     function outline(n:ts.Node){
-      if(ts.isAwaitExpression(n)||ts.isIfStatement(n)||ts.isReturnStatement(n)||ts.isExpressionStatement(n)&&ts.isCallExpression(n.expression))rows!.add(line(s,n.getStart()))
+      if(ts.isIfStatement(n)||ts.isSwitchStatement(n)){
+        rows!.add(line(s,n.getStart()))
+        rows!.add(line(s,n.expression.getStart()))
+        if(ts.isIfStatement(n)&&n.elseStatement)rows!.add(line(s,n.elseStatement.getStart()))
+      }else if(ts.isAwaitExpression(n)||ts.isReturnStatement(n)||ts.isCaseOrDefaultClause(n)||ts.isCatchClause(n)||ts.isThrowStatement(n)){
+        rows!.add(line(s,n.getStart()))
+      }else if(ts.isPropertyAssignment(n)&&ts.isCallExpression(n.parent.parent)&&/^(path|name|url|method)$/.test(n.name.getText())){
+        rows!.add(line(s,n.getStart()))
+      }else if(ts.isExpressionStatement(n)&&ts.isCallExpression(n.expression))other.add(line(s,n.getStart()))
       ts.forEachChild(n,outline)
     }
     outline(node)
+    // 关键行选完后再补相邻上下文，让跨行条件和调用参数可读。
+    for(const n of rows){
+      if(n>start&&n<=end)other.add(n-1)
+      if(n>=start&&n<end)other.add(n+1)
+    }
+  }
+  function addHandler(scope:Scope,fn:ts.FunctionDeclaration){
+    const s=scope.script,start=line(s,fn.getStart())
+    const names=functions.get(s)??new Map<number,string>()
+    if(names.get(start)===fn.name?.text&&fn.name)return
+    add(s,fn,true)
+    if(fn.name){names.set(start,fn.name.text);functions.set(s,names)}
+    // 补齐当前作用域直接调用的短守卫，避免为核对一个条件重读整个工厂。
+    const called=new Set<string>()
+    function collect(node:ts.Node){
+      // 只把两侧独占的不同行当作互斥锚点；同一行的三元式不能仅靠行号区分。
+      if(ts.isIfStatement(node)&&node.elseStatement){
+        const first=(stmt:ts.Statement)=>ts.isBlock(stmt)?stmt.statements[0]:stmt
+        const yes=first(node.thenStatement),no=first(node.elseStatement)
+        if(yes&&no&&!ts.isIfStatement(no)&&line(s,node.thenStatement.end)<line(s,no.getStart())){
+          const pairs=forks.get(s)??[]
+          pairs.push([line(s,yes.getStart()),line(s,no.getStart())]);forks.set(s,pairs)
+          add(s,node);add(s,yes);add(s,no)
+        }
+      }
+      if(ts.isCallExpression(node)&&ts.isIdentifier(node.expression))called.add(node.expression.text)
+      ts.forEachChild(node,collect)
+    }
+    collect(fn)
+    const other=supporting.get(s)??new Set<number>()
+    supporting.set(s,other)
+    for(const stmt of scope.body.statements){
+      if(!ts.isFunctionDeclaration(stmt)||!stmt.name||!called.has(stmt.name.text))continue
+      const first=line(s,stmt.getStart()),last=line(s,stmt.end)
+      if(last-first<32)for(let n=first;n<=last;n++)other.add(n)
+    }
   }
   async function factory(scope:Scope,call:ts.CallExpression){
     if(!ts.isIdentifier(call.expression))return
@@ -80,6 +129,13 @@ export async function flowContext(listeners:{path:string;expression:string}[],re
       for(const fn of target.file.statements){
         if(!ts.isFunctionDeclaration(fn)||fn.name?.text!==imported||!fn.body||!fn.modifiers?.some(m=>m.kind===ts.SyntaxKind.ExportKeyword))continue
         add(s,binding);add(s,call);add(target,fn)
+        const arg=call.arguments[0]
+        if(arg&&ts.isIdentifier(arg))for(const stmt of scope.body.statements){
+          if(!ts.isVariableStatement(stmt))continue
+          for(const dec of stmt.declarationList.declarations){
+            if(ts.isIdentifier(dec.name)&&dec.name.text===arg.text&&dec.initializer&&ts.isObjectLiteralExpression(dec.initializer))add(s,dec,true)
+          }
+        }
         return {script:target,body:fn.body,fn}
       }
     }
@@ -92,7 +148,7 @@ export async function flowContext(listeners:{path:string;expression:string}[],re
     const [name,...rest]=parts
     for(const stmt of body.statements){
       if(ts.isFunctionDeclaration(stmt)&&stmt.name?.text===name&&!rest.length){
-        add(s,stmt,true)
+        addHandler(scope,stmt)
         // 直接调用的成员（例如 service.submit）也可由同一作用域的工厂返回。
         const calls=new Set<string>()
         function collect(n:ts.Node){
@@ -148,7 +204,7 @@ export async function flowContext(listeners:{path:string;expression:string}[],re
           if(!ts.isPropertyAssignment(p)||!ts.isPropertyAccessExpression(p.initializer))continue
           const caller=callbacks.get(p.name.getText())
           if(!caller)continue
-          add(target.script,caller,true);add(s,p,true)
+          addHandler(target,caller);add(s,p,true)
           await follow(scope,p.initializer.getText().split('.'))
         }
         return
@@ -160,5 +216,13 @@ export async function flowContext(listeners:{path:string;expression:string}[],re
     const script=await load(path)
     if(script)await follow({script,body:script.file},expression.split('.'))
   }
-  return Array.from(selected,([s,rows])=>({path:s.path,lines:[...rows].sort((a,b)=>a-b).slice(0,120)}))
+  return Array.from(selected,([s,rows])=>{
+    for(const n of supporting.get(s)??[]){
+      if(rows.size>=120)break
+      rows.add(n)
+    }
+    const lines=[...rows].sort((a,b)=>a-b).slice(0,120)
+    const handlers=[...functions.get(s)??[]].filter(([n])=>lines.includes(n)).map(([line,name])=>({line,name}))
+    return {path:s.path,lines,handlers,forks:(forks.get(s)??[]).filter(pair=>pair.every(n=>lines.includes(n)))}
+  })
 }

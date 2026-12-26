@@ -5,6 +5,7 @@ import {readPathMappings} from './path-mappings'
 import {inScope} from './agent'
 import {key} from './vscode-api'
 import {flowContext} from './flow-context'
+import {valueContext} from './value-context'
 
 const SOURCE=/\.(?:vue|tsx?|jsx?)$/i
 
@@ -164,12 +165,45 @@ export class WorkspaceRelationIndex {
     const {index,packageRoot,rel}=ready
     return index.lookup(packageRoot,{path:rel,line,symbol,event,limit:10})
   }
+  async valueContext(root:v.WorkspaceFolder,uri:v.Uri,expression:string,offset:number,read:(path:string)=>Promise<string|undefined>,usage?:{path:string;prop:string}){
+    const ready=await this.prepare(root,uri,true)
+    if(!ready)return []
+    const {index,packageRoot,rel}=ready
+    return valueContext({path:rel,expression,offset},(from,spec)=>index.importPath(packageRoot,from,spec),read,usage,(child,prop)=>index.propSource(packageRoot,child,prop))
+  }
   async listenerContext(root:v.WorkspaceFolder,uri:v.Uri,matches:IndexMatch[],read:(path:string)=>Promise<string|undefined>){
     const listeners=matches.flatMap(m=>m.listener?[{path:m.path,expression:m.listener}]:[])
     if(!listeners.length)return []
     const ready=await this.prepare(root,uri,true)
     if(!ready)return []
-    return flowContext(listeners,(from,spec)=>ready.index.importPath(ready.packageRoot,from,spec),read)
+    const flow=await flowContext(listeners,(from,spec)=>ready.index.importPath(ready.packageRoot,from,spec),read)
+    // 补充同一父组件中的后续事件候选，仍沿用包内解析、8 个文件和每文件 120 行预算。
+    const sites=new Map<string,Set<number>>()
+    function include(path:string,line:number){
+      const rows=sites.get(path)??new Set<number>()
+      rows.add(line);sites.set(path,rows)
+    }
+    for(const match of matches)for(const event of ready.index.companionEvents(ready.packageRoot,match)){
+      include(match.path,event.listenerLine)
+      include(event.path,event.line)
+    }
+    for(const [path,positions] of sites){
+      const item=flow.find(row=>row.path===path)
+      if(!item&&flow.length>=8)continue
+      const text=await read(path)
+      if(!text)continue
+      const count=text.split('\n').length,lines=new Set(item?.lines)
+      for(const n of positions)if(n<=count&&lines.size<120)lines.add(n)
+      for(const n of positions){
+        if(lines.size>=120)break
+        for(let i=Math.max(1,n-6);i<=Math.min(count,n+6)&&lines.size<120;i++)lines.add(i)
+      }
+      if(!lines.size)continue
+      const sorted=[...lines].sort((a,b)=>a-b)
+      if(item)item.lines=sorted
+      else flow.push({path,lines:sorted,handlers:[],forks:[]})
+    }
+    return flow
   }
   async parentFiles(sourceUri:v.Uri,prop:string):Promise<v.Uri[]>{
     if(sourceUri.scheme!=='file')return []

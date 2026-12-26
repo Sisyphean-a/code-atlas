@@ -1,8 +1,8 @@
 import * as v from 'vscode'
 import path from 'node:path'
-import {renderPanel,type Section,type LessonView} from './panel'
+import {renderPanel,type Section,type LessonView,type Trail} from './panel'
 import {chatEndpoint,chatModel,generationParams} from './model'
-import {inScope,roleName,trace,type Evidence,type TraceRole} from './agent'
+import {continuationLines,inScope,roleName,trace,type Evidence,type TraceNode} from './agent'
 import {typescriptTarget,traceIntent,interpolation,groupFindings,visible,type Finding,type Anchor} from './analysis'
 import {explore} from './local-explore'
 import {selectFunction,teach,type LessonTarget,type Lesson} from './lesson'
@@ -16,7 +16,9 @@ import {doc,key} from './vscode-api'
 
 const ns='codeAtlas.'
 
-type Entry={d:v.Uri;prop:string;offset:number;source:string;intent:string;event?:IndexLookup['event'];declaration?:boolean;lesson?:{target:LessonTarget;answer?:Lesson};scene?:string;focus?:Anchor}
+type TraceRow=Finding&TraceNode&{line:number}
+type TracePage={steps:TraceRow[];summary:string;gap:string;parent?:TraceRow}
+type Entry={d:v.Uri;prop:string;offset:number;source:string;intent:string;event?:IndexLookup['event'];declaration?:boolean;lesson?:{target:LessonTarget;answer?:Lesson};scene?:string;focus?:Anchor;node?:TraceRow}
 
 export function activate(ctx:v.ExtensionContext){
   const sub=ctx.subscriptions
@@ -58,17 +60,30 @@ export function activate(ctx:v.ExtensionContext){
   const past:Entry[]=[],future:Entry[]=[],history:Entry[]=[]
   let origin:Entry|undefined
   let job:AbortController|undefined
-  let inferred:(Finding & {role?:TraceRole})[]=[]
-  let conclusion=''
-  let gap=''
-  function stopTrace(){job?.abort();job=undefined;inferred=[];gap='';conclusion=''}
+  // undefined 是当前探索的起点。同一行可能属于不同分支，按已核实的步骤对象区分。
+  const traces=new Map<TraceRow|undefined,TracePage>()
+  // 只保存原始预取的行号。深入时重新验证路径并从当前文档取行，不重放旧源码或模型回复。
+  const prefetch=new Map<string,Set<number>>()
+  const writeRows:TraceRow[]=[]
+  function cancelJob(){job?.abort();job=undefined}
+  function stopTrace(){cancelJob();traces.clear();prefetch.clear();writeRows.length=0}
+  function parents(node:TraceRow|undefined){
+    const path:(TraceRow|undefined)[]=[]
+    while(node){node=traces.get(node)?.parent;path.push(node)}
+    return path.reverse()
+  }
+  function visit(node:TraceRow|undefined){
+    if(!current||!result||!traces.has(node))return
+    remember({...current,node,focus:node})
+    draw()
+  }
   sub.push({dispose:stopTrace})
   let panel:v.WebviewView|undefined
   let revision=0
   let targets:Finding[]=[]
   let page=renderPanel('Code Atlas','尚未开始探索。','',[],revision)
-  function display(title:string,notice:string,sections:Section[]=[],reason='',lesson?:LessonView){
-    page=renderPanel(title,notice,reason,sections,++revision,lesson)
+  function display(title:string,notice:string,sections:Section[]=[],reason='',lesson?:LessonView,trail?:Trail){
+    page=renderPanel(title,notice,reason,sections,++revision,lesson,trail)
     targets=page.targets
     if(panel)panel.webview.html=page.html
   }
@@ -79,37 +94,64 @@ export function activate(ctx:v.ExtensionContext){
       const listener=view.webview.onDidReceiveMessage(msg=>{
         if(panel!==view||msg?.revision!==revision)return
         if(msg.adjust===true&&current?.lesson&&result){void runModel('adjust');return}
+        if(Number.isInteger(msg.level)){
+          const path=parents(current?.node)
+          if(msg.level>=0&&msg.level<path.length){cancelJob();visit(path[msg.level])}
+          return
+        }
         if(!Number.isInteger(msg.id))return
         const row=targets[msg.id]
-        if(row)void v.commands.executeCommand(ns+'jump',row,generation)
+        if(!row)return
+        if(msg.drill===true){
+          const step=traces.get(current?.node)?.steps.find(item=>item===row)
+          if(!step||job)return
+          if(traces.has(step))visit(step)
+          else void runModel('trace',performance.now(),step)
+          return
+        }
+        void v.commands.executeCommand(ns+'jump',row,generation)
       })
       view.onDidDispose(()=>{listener.dispose();if(panel===view)panel=undefined})
       view.webview.html=page.html
     }
   }))
-  function sourceItem(row:Finding,label:string){
+  function sourceItem(row:Finding,label:string,line?:number){
     const target=v.Uri.parse(row.uri)
-    const file=v.workspace.textDocuments.find(d=>key(d.uri)===row.uri)
-    return {row,label,location:path.basename(target.path)+(file?':'+(file.positionAt(row.offset).line+1):'')}
+    if(line===undefined){
+      const file=v.workspace.textDocuments.find(d=>key(d.uri)===row.uri)
+      if(file)line=file.positionAt(row.offset).line+1
+    }
+    return {row,label,location:path.basename(target.path)+(line?':'+line:'')}
   }
   function draw(){
     if(!current||!result)return
-    const scene=current.scene
+    const {scene,node,prop}=current
+    const view=traces.get(node)
+    const inferred=view?.steps??[],gap=view?.gap??''
     const sections:Section[]=[]
-    if(inferred.length){
-      const entries=inferred.map(r=>({...sourceItem(r,r.text),role:r.role}))
-      const keySteps=entries.filter(e=>e.role!=='pass')
-      sections.push({title:current.intent,expanded:true,inferred:true,conclusion,entries:keySteps.length?keySteps:entries})
+    // 赋值点按源码展示，不当作顺序执行步骤；即使模型漏报，所有已找到的位置仍可跳转。
+    function stateWrites(){
+      if(node||!writeRows.length)return
+      const missing=writeRows.some(w=>!inferred.some(step=>step.uri===w.uri&&step.line===w.line))
+      sections.push({title:'本地状态写入',expanded:missing,entries:writeRows.map(w=>sourceItem(w,w.text,w.line))})
+    }
+    if(inferred.length||node){
+      const entries=inferred.map(r=>({...sourceItem(r,r.text,r.line),role:r.role,branch:r.branch,visited:traces.has(r)}))
+      const keySteps=entries.filter(e=>e.role!=='pass'||e.branch?.length)
+      if(entries.length)sections.push({title:node?'节点深入':current.intent,expanded:true,inferred:true,conclusion:view?.summary,entries:keySteps.length?keySteps:entries})
       if(keySteps.length&&keySteps.length<entries.length)sections.push({title:'完整传递路径',expanded:false,inferred:true,entries})
-      if(current.event)append('本地事件位置',result.rows.slice(1))
-      const warnings=result.warnings.filter(w=>w!=='已找到传值关系，尚未解析出固定文案。')
-      display(current.prop+(scene?' · '+scene:''),warnings.join('\n'),sections,gap)
+      stateWrites()
+      if(!node&&current.event)append('本地事件位置',result.rows.slice(1))
+      const warnings=node?[]:result.warnings.filter(w=>w!=='已找到传值关系，尚未解析出固定文案。')
+      const trail=node?{parents:parents(node).map(row=>row?.text??prop),origin:{...sourceItem(node,node.text,node.line),branch:node.branch}}:undefined
+      display(node?.text??prop+(scene?' · '+scene:''),warnings.join('\n'),sections,gap,undefined,trail)
       return
     }
     if(current.lesson){
       display(current.prop,'',[],gap,{...current.lesson,uri:key(current.d),file:path.basename(current.d.path)})
       return
     }
+    stateWrites()
     const groups=groupFindings(visible(result.rows,scene))
     for(const [name,values] of groups.scenes){
       const decision=values[0].guards?.[0]
@@ -225,25 +267,30 @@ export function activate(ctx:v.ExtensionContext){
     const pick=typeof request==='string'&&choices.includes(request)?request:await v.window.showQuickPick(['全部场景',...choices],{title:'按状态筛选 · 未确定的来源保留'})
     if(!pick||generation!==id||!current)return
     stopTrace()
-    remember({...current,scene:pick=== '全部场景'?undefined:pick});draw()
+    remember({...current,node:undefined,scene:pick=== '全部场景'?undefined:pick});draw()
     return visible(result.rows,current.scene)
   })
   async function restore(e:Entry){
     const reusable=result&&origin&&key(e.d)===key(origin.d)&&e.offset===origin.offset&&e.source===origin.source&&e.lesson===origin.lesson
-    if(reusable){stopTrace();current=e;draw()}else await run(e)
+    if(e.node&&(!reusable||!traces.has(e.node)))e={...e,node:undefined,focus:undefined}
+    if(reusable){
+      if(current?.scene!==e.scene)stopTrace();else cancelJob()
+      current=e;draw()
+    }else await run(e)
     if(!result||current!==e)return
-    const target=reusable&&e.focus&&result.rows.some(r=>r.uri===e.focus!.uri&&r.offset===e.focus!.offset)
-      ?e.focus:{uri:key(e.d),offset:e.offset}
+    const rows=[...result.rows,...writeRows,...traces.get(e.node)?.steps??[]]
+    const target=reusable&&e.focus&&rows.some(r=>r.uri===e.focus!.uri&&r.offset===e.focus!.offset)
+      ?e.focus:e.node??{uri:key(e.d),offset:e.offset}
     await show(target,generation)
     return visible(result.rows,e.scene)
   }
   function move(from:Entry[],to:Entry[]){const e=from.pop();if(!e||!current)return;to.push(current);return restore(e)}
   command('back',()=>move(past,future));command('forward',()=>move(future,past))
   command('history',async()=>{
-    const pick=await v.window.showQuickPick(history.slice().reverse().map(e=>({label:e.prop,description:e.scene??'全部场景',detail:e.focus?.uri??e.d.toString(),e})),{title:'本次探索'})
+    const pick=await v.window.showQuickPick(history.slice().reverse().map(e=>({label:e.node?.text??e.prop,description:e.node?e.prop:e.scene??'全部场景',detail:e.focus?.uri??e.d.toString(),e})),{title:'本次探索'})
     if(pick){remember(pick.e);return restore(pick.e)}
   })
-  command('refresh',()=>{const e=current;return e&&exploreAndTrace(e)})
+  command('refresh',()=>{const e=current;return e&&exploreAndTrace({...e,node:undefined,focus:undefined})})
   function endpoint(){
     const c=v.workspace.getConfiguration('codeAtlas')
     try{return chatEndpoint(c.get<string>('baseUrl',''),c.get<number>('port',11434))}
@@ -270,11 +317,11 @@ export function activate(ctx:v.ExtensionContext){
     void v.window.showInformationMessage('已清除此地址的 API Key。')
   })
   command('showTraceLog',()=>output.show(true))
-  command('deepTrace',()=>runModel('trace'))
-  async function runModel(mode:'lesson'|'adjust'|'trace',started=performance.now()){
+  command('deepTrace',()=>runModel('trace',performance.now(),current?.node))
+  async function runModel(mode:'lesson'|'adjust'|'trace',started=performance.now(),node?:TraceRow){
     const prepared=performance.now()
     const teaching=mode!=='trace'
-    const actionName=teaching?'函数讲解':'深度追踪'
+    const actionName=teaching?'函数讲解':node?'继续追踪':'深度追踪'
     if(!v.workspace.isTrusted||v.env.remoteName)return v.window.showWarningMessage(actionName+'仅支持受信任的本地工作区。')
     if(!current||!result)return v.window.showInformationMessage('请先探索一个源码位置。')
     const url=endpoint();if(!url)return
@@ -287,10 +334,10 @@ export function activate(ctx:v.ExtensionContext){
     const {rows:sourceRows,eventMatches}=result
     const rows=visible(sourceRows,current.scene)
     const usage=sourceRows[0]
-    const intent=session.intent
-    const bindings=intent==='执行流程'?[]:rows.filter(r=>r.binding)
-    // 有多条父级传参时先选分支；其余直接从当前选中位置开始，由 AI 自行取证。
-    const choices=bindings.length?bindings:[usage]
+    const intent=node?'节点深入':session.intent
+    const bindings=node||intent==='执行流程'?[]:rows.filter(r=>r.binding)
+    // 深入已有步骤时以核实过的源码行为起点，不回到原始绑定重新选择。
+    const choices=bindings.length?bindings:[node??usage]
     const options=choices.map(row=>({
       label:row.binding??row.text,
       description:v.workspace.asRelativePath(v.Uri.parse(row.uri)),
@@ -316,7 +363,9 @@ export function activate(ctx:v.ExtensionContext){
     }
     if(session!==current||id!==generation||!v.workspace.isTrusted||endpoint()?.href!==url.href)return
     if(v.workspace.getConfiguration('codeAtlas').get<string>('model','').trim()!==model)return
-    stopTrace();draw()
+    if(node){
+      if(job||!traces.has(session.node))return
+    }else{stopTrace();draw()}
     const controller=new AbortController();job=controller
     const signal=controller.signal
     const runId=++traceId
@@ -359,10 +408,11 @@ export function activate(ctx:v.ExtensionContext){
           session.lesson.answer=answer
           draw();mark('更新面板');return answer.steps.length
         }
-        const start=workspace.snippet(originDoc,pick.row.offset)
+        const start=node?workspace.definitionSnippet(originDoc,node.offset):workspace.snippet(originDoc,pick.row.offset)
+        if(node&&start.line!==node.line)throw Error('节点位置已改变，请重新分析。')
         const column=originDoc.positionAt(pick.row.offset).character
         const token=originDoc.getWordRangeAtPosition(originDoc.positionAt(pick.row.offset),/[$\w]+/g)
-        const selected=pick.row===usage?session.prop:token?originDoc.getText(token):''
+        const selected=node?'':pick.row===usage?session.prop:token?originDoc.getText(token):''
         const focus=selected&&(session.event||session.declaration!==undefined||/^[$\w]+$/.test(selected))?{symbol:selected,intent,column:column+1}:undefined
         let branch
         if(pick.row.binding){
@@ -370,8 +420,44 @@ export function activate(ctx:v.ExtensionContext){
           branch={prop:session.prop,field:pick.row.binding,usage:workspace.snippet(await doc(usage.uri),usage.offset)}
         }
         const extras:Evidence[]=[]
+        const via:{path:string;line:number}[]=[],upstream:typeof via=[]
+        function selectedLines(file:v.TextDocument,lines:number[]){
+          const evidence=workspace.rangeSnippet(file,lines[0],lines[0])
+          evidence.snippet=lines.map(n=>n+': '+file.lineAt(n-1).text.slice(0,300)).join('\n')
+          return evidence
+        }
         const handlerRow=intent==='执行流程'?sourceRows.find(row=>row.text.startsWith('事件处理函数')):undefined
-        if(session.declaration!==undefined){
+        if(node){
+          const route=node===session.node?parents(node):[...parents(session.node),session.node]
+          const hops=route.map((parent,i)=>({steps:traces.get(parent)!.steps,chosen:route[i+1]??node}))
+          const inherited=continuationLines(hops,prefetch)
+          if(!await workspace.allowed(session.d))throw Error('原入口不在可读源码范围内')
+          const entry=workspace.snippet(await doc(key(session.d)),session.offset)
+          extras.push(entry)
+          via.push({path:entry.path!,line:entry.line})
+          for(const step of route){
+            if(!step)continue
+            const uri=v.Uri.parse(step.uri)
+            if(!await workspace.allowed(uri))throw Error('上级节点不在可读源码范围内')
+            via.push({path:workspace.relPath(uri),line:step.line})
+          }
+          for(const [uri,rows] of inherited){
+            signal.throwIfAborted()
+            if(!await workspace.allowed(v.Uri.parse(uri)))continue
+            const file=await doc(uri)
+            const lines=[...rows].filter(n=>n<=file.lineCount).sort((a,b)=>a-b)
+            if(lines.length)extras.push(selectedLines(file,lines))
+          }
+          if(session.intent==='执行流程')for(const {steps,chosen} of hops){
+            for(const row of steps){
+              if(row===chosen)break
+              if(row.branch?.some((name,i)=>chosen.branch?.[i]!==name))continue
+              const path=extras.find(item=>item.uri===row.uri)?.path
+              if(path)upstream.push({path,line:row.line})
+            }
+          }
+          log('继承来路 '+via.map(v=>v.path+':'+v.line).join(' → ')+' · 节点证据 '+(extras.length-1)+' 个文件 · 上游 '+upstream.length+' 处')
+        }else if(session.declaration!==undefined){
           const targets=session.declaration?[usage,...sourceRows.slice(1,2)]:sourceRows.slice(1,3)
           for(const target of targets){
             const uri=v.Uri.parse(target.uri)
@@ -410,7 +496,7 @@ export function activate(ctx:v.ExtensionContext){
           return file
         }
         try{
-          const matches=eventMatches??await relationIndex.lookup(root,v.Uri.parse(pick.row.uri),start.line,focus?.symbol??pick.row.text,session.event)
+          const matches=node?[]:eventMatches??await relationIndex.lookup(root,v.Uri.parse(pick.row.uri),start.line,focus?.symbol??pick.row.text,session.event)
           const listeners:Finding[]=[]
           for(const match of matches){
             if(match.path===start.path&&match.line===start.line)continue
@@ -433,12 +519,36 @@ export function activate(ctx:v.ExtensionContext){
           if(matches.length)log('关系索引 '+matches.length+' 处候选 → 预取 '+indexed.length+' 处')
           if(intent==='执行流程'||intent==='事件去向'){
             const flow=await relationIndex.listenerContext(root,originDoc.uri,matches,async rel=>(await source(rel))?.getText())
-            for(const {path:rel,lines} of flow){
+            if(job!==controller||id!==generation||signal.aborted)return
+            const candidates:Finding[]=[]
+            for(const {path:rel,lines,handlers,forks} of flow){
               const file=sources.get(rel)!
-              const evidence=workspace.rangeSnippet(file,lines[0],lines[0])
-              evidence.snippet=lines.map(n=>n+': '+file.lineAt(n-1).text.slice(0,300)).join('\n')
-              indexed.push(evidence)
+              indexed.push({...selectedLines(file,lines),forks})
+              for(const handler of handlers){
+                const uri=key(file.uri),offset=file.offsetAt(file.lineAt(handler.line-1).range.start)
+                if(!sourceRows.some(r=>r.uri===uri&&r.offset===offset))candidates.push({uri,offset,text:'候选实现 · '+handler.name,kind:'path'})
+              }
               log('预取调用关系 '+rel+' · '+lines.length+' 行')
+            }
+            if(candidates.length){
+              sourceRows.push(...candidates);draw()
+              log('本地候选实现预览 · '+candidates.length+' 处 · 入口起 '+Math.round(performance.now()-started)+' ms')
+            }
+          }else if(!node&&['数据来源','数据去向','显示条件','禁用条件','表单读写'].includes(intent)){
+            const child=branch?.usage.path?{path:branch.usage.path,prop:branch.prop}:undefined
+            const values=await relationIndex.valueContext(root,originDoc.uri,pick.row.binding??selected,pick.row.offset,async rel=>(await source(rel))?.getText(),child)
+            if(job!==controller||id!==generation||signal.aborted)return
+            for(const {path:rel,lines,writes} of values){
+              const file=sources.get(rel)!,uri=key(file.uri)
+              indexed.push({...selectedLines(file,lines),writes:writes.map(w=>w.line)})
+              for(const {line,text} of writes){
+                const offset=file.offsetAt(file.lineAt(line-1).range.start)
+                writeRows.push({uri,offset,line,text,kind:'path'})
+              }
+              log('预取数据来源 '+rel+' · '+lines.length+' 行'+(writes.length?' · 写入 '+writes.map(w=>w.line).join(','):''))
+            }
+            if(writeRows.length){
+              draw();log('本地状态写入预览 · '+writeRows.length+' 处 · 入口起 '+Math.round(performance.now()-started)+' ms')
             }
           }
         }catch(error){
@@ -448,24 +558,33 @@ export function activate(ctx:v.ExtensionContext){
         mark('关系索引与片段预取')
         const docs=await workspace.discoverDocs(v.Uri.parse(pick.row.uri))
         if(docs.length)log('业务文档 '+docs.join('、'))
-        const docEvidence=await workspace.preloadDocs(docs,[start.path??'',focus?.symbol??'',intent,...sources.keys()])
+        const docEvidence=node?[]:await workspace.preloadDocs(docs,[start.path??'',focus?.symbol??'',intent,...sources.keys()])
         if(docEvidence.length)log('预加载业务文档 '+docEvidence.map(e=>e.path).join('、'))
         mark('业务文档发现与预加载')
         log('生成参数 '+JSON.stringify(params))
-        const answer=await trace(start,workspace.tools,ask,signal,branch,focus,log,docs,[...extras,...indexed,...docEvidence])
+        const target=node?{intent:session.intent,node:{text:node.text,role:node.role,branch:node.branch},via,upstream}:focus
+        const answer=await trace(start,workspace.tools,ask,signal,branch,target,log,docs,[...extras,...indexed,...docEvidence])
         mark('追踪与证据核对（含模型和工具）')
         if(job!==controller||id!==generation||signal.aborted)return
-        const steps=await Promise.all(answer.steps.map(async ({uri,line,text,role})=>{
+        const steps=await Promise.all(answer.steps.map(async ({uri,line,text,role,branch})=>{
           const file=await doc(uri)
           const offset=file.offsetAt(file.lineAt(line-1).range.start)
-          return {uri,offset,text,role,kind:'unknown' as const}
+          return {uri,offset,line,text,role,branch,kind:'unknown' as const}
         }))
         if(job!==controller||id!==generation||signal.aborted)return
-        inferred=steps;gap=answer.gap;conclusion=answer.summary
-        draw();mark('整理结果与更新面板')
-        const details=answer.steps.map(({path:rel,uri,line,text,role},index)=>{
+        if(!node)for(const item of [...extras,...indexed]){
+          const rows=prefetch.get(item.uri)??new Set<number>()
+          for(const match of item.snippet.matchAll(/^(\d+): /gm))rows.add(Number(match[1]))
+          if(rows.size)prefetch.set(item.uri,rows)
+        }
+        const parent=node===session.node?traces.get(node)?.parent:session.node
+        traces.set(node,{steps,parent,gap:answer.gap,summary:answer.summary})
+        if(node&&node!==session.node)visit(node);else draw()
+        mark('整理结果与更新面板')
+        const details=answer.steps.map(({path:rel,uri,line,text,role,branch},index)=>{
           const location=rel??workspace.relPath(v.Uri.parse(uri))
-          return String(index+1).padStart(2,'0')+' ['+(role?roleName(role):'位置')+'] '+location+':'+line+' · '+text.replace(/\s+/g,' ')
+          const route=branch?' ['+branch.join(' › ').replace(/\s+/g,' ')+']':''
+          return String(index+1).padStart(2,'0')+' ['+(role?roleName(role):'位置')+']'+route+' '+location+':'+line+' · '+text.replace(/\s+/g,' ')
         })
         log(['完成 · '+answer.steps.length+' 步'+(answer.gap?' · 断点：'+answer.gap.replace(/\s+/g,' '):''),...details].join('\n'))
         return answer.steps.length
@@ -484,13 +603,14 @@ export function activate(ctx:v.ExtensionContext){
     const uris=new Set<string>()
     if(current)uris.add(key(current.d))
     if(result)for(const row of result.rows)uris.add(row.uri)
-    for(const row of inferred)uris.add(row.uri)
+    for(const view of traces.values())for(const row of view.steps)uris.add(row.uri)
+    for(const row of writeRows)uris.add(row.uri)
     return uris
   }
   // 只有当前结果展示的源码变化才使结果失效，浏览其他文件不打断探索。
   const invalidate=(uri?:v.Uri)=>{
     if(!current)return
-    if(uri&&!resultSources().has(key(uri)))return
+    if(uri&&!resultSources().has(key(uri))){prefetch.delete(key(uri));return}
     stopTrace();generation++;result=undefined;display(current.prop,'源码有变化，请重新分析。')
   }
   const changed=(operation:'create'|'change'|'delete')=>(uri?:v.Uri)=>{
