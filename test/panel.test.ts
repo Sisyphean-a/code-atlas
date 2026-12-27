@@ -31,6 +31,14 @@ test('文案和模型输出只作为文本，跳转使用当前结果中的源�
   assert.deepEqual(view.targets,[row])
 })
 
+test('修改建议复用已取证步骤的跳转目标，模型文字不能生成操作',()=>{
+  const row:Finding={uri:'file:///rule.ts',offset:80,text:'改门槛：<img src=x>',kind:'unknown'}
+  const view=renderPanel('visible','','',[{title:'显示条件',expanded:true,inferred:true,entries:[{row,role:'condition',label:row.text,location:'rule.ts:8'}]}],1)
+  assert.match(view.html,/data-id="0">门槛 · rule.ts:8/)
+  assert.ok(!view.html.includes('<img'))
+  assert.deepEqual(view.targets,[row])
+})
+
 test('先展示推断和可跳转的来源，再折叠断点和本地提示',()=>{
   const row:Finding={uri:'file:///demo.ts',offset:80,text:'获取选项',kind:'unknown'}
   const view=renderPanel('items','本地未找到绑定','加载时机',[{title:'数据来源',expanded:true,inferred:true,conclusion:'来自 <API>',entries:[{row,role:'request',label:row.text,location:'demo.ts:8'}]}],6)

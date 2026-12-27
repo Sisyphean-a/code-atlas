@@ -290,6 +290,7 @@ function templateAccess(s:Script,offset:number){
   const tree=s.page?.tree
   if(!tree)return
   const covers=(node:{loc:{start:{offset:number};end:{offset:number}}})=>node.loc.start.offset<=offset&&offset<node.loc.end.offset
+  const loops=new Map<string,string>()
   function visit(nodes:TemplateChildNode[]):string|undefined{
     for(const node of nodes){
       if(!covers(node))continue
@@ -297,7 +298,16 @@ function templateAccess(s:Script,offset:number){
       if(node.type!==NodeTypes.ELEMENT)continue
       for(const prop of node.props){
         if(prop.type!==NodeTypes.DIRECTIVE)continue
-        if(prop.name==='for'||prop.name==='slot')return
+        if(prop.name==='slot')return
+        if(prop.name==='for'){
+          const match=prop.exp?.loc.source.match(/^\s*\(?\s*([\w$]+)\s*(?:,\s*([\w$]+)\s*)?\)?\s+(?:in|of)\s+([\w$]+(?:\.[\w$]+)*)\s*$/)
+          if(!match)return
+          const [,alias,index,source]=match
+          const [base,...tail]=source.split('.')
+          if(loops.get(base)==='')return
+          loops.set(alias,[loops.get(base)??base,...tail].join('.'))
+          if(index)loops.set(index,'')
+        }
       }
       for(const prop of node.props)if(prop.type===NodeTypes.DIRECTIVE&&prop.exp&&covers(prop.exp))return access(prop.exp.loc)
       return visit(node.children)
@@ -323,7 +333,12 @@ function templateAccess(s:Script,offset:number){
     }
     return find(file)
   }
-  return visit(tree.children)
+  const expression=visit(tree.children)
+  if(!expression)return
+  const [root,...tail]=expression.split('.')
+  const source=loops.get(root)
+  if(source==='')return
+  return {expression,binding:source?[source,...tail].join('.'):expression}
 }
 
 // 跟踪静态取值链；只读取被选中的返回字段，不把同名属性或同一工厂的其他状态当成依赖。
@@ -345,6 +360,12 @@ export async function valueContext(origin:Origin,resolve:(from:string,specifier:
     return scripts.get(path)
   }
   async function template(s:Script,expression:string,tail:string[]=[],ctx:Context=rootCtx){
+    const call=expression.trim().match(/^([\w$]+)\(\s*[\w$]+(?:\.[\w$]+)*\s*\)$/)
+    if(call){
+      const decl=findLocal(s.file,call[1])
+      if(decl)await predicate(s,decl)
+      return
+    }
     const [name,...parts]=expression.trim().split('.')
     if(!/^[\w$]+$/.test(name??''))return
     for(const stmt of s.file.statements){
@@ -370,7 +391,18 @@ export async function valueContext(origin:Origin,resolve:(from:string,specifier:
     if(ts.isPropertyAccessExpression(expr))return follow(s,expr.expression,[expr.name.text,...parts],templateRoot,ctx)
     if(ts.isElementAccessExpression(expr)){
       const key=staticKey(s,expr.argumentExpression)
-      if(key===undefined)return
+      if(key===undefined){
+        // 动态键无法确定具体项，只追已核实的 ref 容器整体替换。
+        const base=expr.expression
+        if(ts.isPropertyAccessExpression(base)&&base.name.text==='value'&&ts.isIdentifier(base.expression)){
+          const decl=s.declaration(base.expression)
+          if(decl&&isVueRef(s,decl)){
+            mark(s,expr,'动态下标 · 仅核对集合整体写入')
+            await follow(s,base,[],undefined,ctx)
+          }
+        }
+        return
+      }
       s.selected.add(s.line(expr.getStart()));mark(s,expr,'静态下标 '+key)
       return follow(s,expr.expression,[key,...parts],templateRoot,ctx)
     }
@@ -429,6 +461,9 @@ export async function valueContext(origin:Origin,resolve:(from:string,specifier:
       if(ts.isVariableDeclaration(decl)&&decl.initializer){
         s.selected.add(s.line(decl.getStart()))
         await follow(s,decl.initializer,parts,templateRoot,ctx)
+      }else if(templateRoot!==undefined&&ts.isFunctionDeclaration(decl)&&decl.body){
+        s.add(decl)
+        for(const r of returnExpressions(decl.body))if(r.expression)await follow(s,r.expression,parts,templateRoot,ctx)
       }else if(ts.isImportSpecifier(decl)||ts.isImportClause(decl)){
         await followImport(s,decl,parts,templateRoot,ctx)
       }else if(ts.isParameter(decl)&&decl.initializer){
@@ -572,6 +607,32 @@ export async function valueContext(origin:Origin,resolve:(from:string,specifier:
       }
     }
   }
+  // 条件函数只沿实际绑定展开，模板实参不是脚本中的同名全局变量。
+  const predicates=new Set<ts.Declaration>()
+  async function predicate(s:Script,decl:ts.Declaration):Promise<void>{
+    if(predicates.has(decl)||predicates.size>=40)return
+    predicates.add(decl)
+    if(isImportDecl(decl)){
+      const module=importModule(decl),name=importName(decl)
+      const path=module&&resolve(s.path,module),entry=path&&await load(path)
+      const exp=entry&&name&&await findExport(entry,name)
+      if(exp){s.add(decl);await predicate(exp.target,exp.decl)}
+      return
+    }
+    const fn=ts.isVariableDeclaration(decl)&&decl.initializer?unwrap(decl.initializer):decl
+    if(!(ts.isFunctionDeclaration(fn)||ts.isArrowFunction(fn)||ts.isFunctionExpression(fn))||!fn.body)return
+    s.add(fn);mark(s,fn,'判断依据')
+    const calls=new Set<ts.Declaration>()
+    function visit(n:ts.Node){
+      if(ts.isCallExpression(n)&&ts.isIdentifier(n.expression)){
+        const d=s.declaration(n.expression)
+        if(d)calls.add(d)
+      }
+      ts.forEachChild(n,visit)
+    }
+    visit(fn.body)
+    for(const d of calls)await predicate(s,d)
+  }
   async function dependencies(s:Script,node:ts.Node,ctx:Context){
     const refs:ts.Expression[]=[]
     function collect(n:ts.Node){
@@ -693,6 +754,10 @@ export async function valueContext(origin:Origin,resolve:(from:string,specifier:
       const method=callee.name.text,recv=callee.expression,cb=args[0]&&(ts.isArrowFunction(args[0])||ts.isFunctionExpression(args[0]))?args[0]:undefined
       if(['filter','find','findLast','some','every'].includes(method)){
         const cl=s.line(call.getStart());s.selected.add(cl);mark(s,call,method==='filter'?'过滤条件':`${method} 条件`)
+        if(args[0]&&ts.isIdentifier(args[0])){
+          const decl=s.declaration(args[0])
+          if(decl)await predicate(s,decl)
+        }
         await follow(s,recv,parts,templateRoot,ctx)
         if(cb){
           const cctx=callbackCtx(s,recv,cb,ctx)
@@ -1093,7 +1158,7 @@ export async function valueContext(origin:Origin,resolve:(from:string,specifier:
     }
   }else{
     const expression=templateAccess(s,origin.offset)
-    if(expression&&expression.split('.').includes(origin.expression.split('.').at(-1)!))await template(s,expression)
+    if(expression&&expression.expression.split('.').includes(origin.expression.split('.').at(-1)!))await template(s,expression.binding)
   }
   if(usage){
     const child=await load(usage.path)
@@ -1108,8 +1173,58 @@ export async function valueContext(origin:Origin,resolve:(from:string,specifier:
       propReads(child.file)
     }
   }
+  // 写入本身优先，剩余行留给触发它的局部调用链、守卫和生命周期。
+  function triggers(s:Script){
+    if(!s.writes.size||s.selected.size>=120)return
+    const calls=new Map<ts.Declaration,ts.CallExpression[]>(),queue:ts.Node[]=[]
+    const visited=new Set<ts.Node>()
+    function collect(n:ts.Node){
+      if((ts.isBinaryExpression(n)||ts.isCallExpression(n)||ts.isPrefixUnaryExpression(n)||ts.isPostfixUnaryExpression(n))&&s.writes.has(n.getStart()))queue.push(n)
+      if(ts.isCallExpression(n)){
+        const refs:ts.Expression[]=[n.expression]
+        const api=ts.isIdentifier(n.expression)?callApiName(s,n.expression,'vue'):undefined
+        if(api&&['onMounted','onActivated','onBeforeMount','watch','watchEffect'].includes(api)){
+          const callback=n.arguments[api==='watch'?1:0]
+          if(callback)refs.push(callback)
+        }
+        for(const ref of refs)if(ts.isIdentifier(ref)){
+          const decl=s.declaration(ref)
+          if(decl){const list=calls.get(decl)??[];list.push(n);calls.set(decl,list)}
+        }
+      }
+      ts.forEachChild(n,collect)
+    }
+    collect(s.file)
+    for(const node of queue){
+      if(s.selected.size>=120)break
+      let fn=node.parent
+      while(fn&&!ts.isFunctionLike(fn))fn=fn.parent
+      if(!fn)continue
+      if(!visited.has(fn)){
+        visited.add(fn)
+        const decl=ts.isFunctionDeclaration(fn)?fn:ts.isVariableDeclaration(fn.parent)?fn.parent:undefined
+        if(decl){
+          for(const caller of calls.get(decl)??[]){
+            s.context(caller);mark(s,caller,'调用写入路径');queue.push(caller)
+          }
+        }else if(ts.isCallExpression(fn.parent))s.selected.add(s.line(fn.parent.getStart()))
+      }
+      // 只补到实际写入或调用所在的语句，含前置返回、异常分类和去重键。
+      for(let child=node;child!==fn;child=child.parent){
+        const block=child.parent
+        if(ts.isCatchClause(block)){s.selected.add(s.line(block.getStart()));s.add(block.parent.tryBlock)}
+        if(ts.isIfStatement(block))s.add(block.expression)
+        if(!ts.isBlock(block))continue
+        for(const before of block.statements){
+          if(before===child)break
+          if(ts.isIfStatement(before)||ts.isVariableStatement(before)||ts.isExpressionStatement(before))s.add(before)
+        }
+      }
+    }
+  }
   return [...scripts.values()].flatMap(item=>{
     if(!item?.selected.size&&!item?.transforms.size)return []
+    triggers(item)
     const writes=[...item.writes.values()].sort((a,b)=>a.line-b.line)
     const lines=[...new Set([...writes.map(w=>w.line),...item.selected])].slice(0,120).sort((a,b)=>a-b)
     const transforms:[ValueTransform,string][]=[]

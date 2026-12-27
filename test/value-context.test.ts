@@ -69,6 +69,59 @@ test('从子组件 computed 的 props 追到唯一父级；新增第二处绑定
   assert.deepEqual((await collect()).map(r=>r.path),[path])
 })
 
+test('循环分组和父级函数绑定能核对筛选条件，不串入同名脚本变量',async()=>{
+  const files:Record<string,string>={
+    'View.vue':`<script setup>
+import Item from './Item.vue'
+const group=ref(false)
+function eligible(row){return row.stock>0}
+const available=computed(()=>rows.filter(eligible))
+const groups=computed(()=>[{visible:available.value.length>=3}])
+</script><template>
+<div v-for="group in groups"><Item v-for="row in rows" :enabled="eligible(row)" v-if="group.visible"/></div>
+</template>`,
+    'Item.vue':`<script setup>
+const props=defineProps()
+const disabled=computed(()=>!props.enabled)
+</script><template><button :disabled="disabled"/></template>`
+  }
+  const index=new ProjectRelationIndex()
+  for(const [path,text] of Object.entries(files))index.updateFile('',path,text)
+  async function evidence(path:string,expression:string){
+    const rows=await valueContext({path,expression,offset:files[path].lastIndexOf(expression)},(f,s)=>index.importPath('',f,s),async f=>files[f],undefined,(child,key)=>index.propSource('',child,key))
+    return rows.find(x=>x.path==='View.vue')?.lines??[]
+  }
+  const display=await evidence('View.vue','group.visible')
+  assert.ok([4,5,6].every(n=>display.includes(n))&&!display.includes(3))
+  assert.ok((await evidence('Item.vue','disabled')).includes(4))
+  index.updateFile('','View.vue',files['View.vue'].replace('row in rows','eligible in rows'))
+  assert.equal(index.propSource('','Item.vue','enabled'),undefined)
+})
+
+test('写入反查调用守卫、生命周期和异常分流，不跟随同名局部函数',async()=>{
+  const text=`const visible=ref(false)
+function show(){visible.value=true}
+function attempt(){
+  if(alreadySeen()){return}
+  remember()
+  show()
+}
+function init(){attempt()}
+onMounted(init)
+function unrelated(show){show()}
+function recover(){
+  try{submit()}catch(e){
+    if(cancelled(e)){return}
+    visible.value=true
+  }
+}
+visible.value`
+  const [row]=await valueContext({path:'a.ts',expression:'visible',offset:text.lastIndexOf('visible')},()=>undefined,async()=>text)
+  assert.deepEqual(row.writes.map(w=>w.line),[2,14])
+  assert.ok([4,5,6,8,9,13].every(n=>row.lines.includes(n)))
+  assert.ok(!row.lines.includes(10))
+})
+
 test('模板点选属性名时保留所属对象，不能把同名变量或列表内局部别名作为来源',async()=>{
   const text=`<script setup>
 const busy=ref(false)

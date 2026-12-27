@@ -18,7 +18,7 @@ export type IndexMatch = {
 }
 export type IndexLookup = { path:string; line?:number; symbol?:string; limit?:number; event?:{kind:'listener'|'emit'|'emitDecl';column:number} }
 
-type PropUse = { name:string; expression:string; line:number; column:number }
+type PropUse = { local?:boolean; name:string; expression:string; line:number; column:number }
 type EventUse = { name:string; expression:string; line:number; column:number }
 type SlotBinding = { prop:string; local:string; line:number; column:number }
 type SlotUse = {
@@ -519,16 +519,22 @@ function parseVue(source:string,file:Omit<ParsedFile,'path'>){
       for(const match of slot.content.matchAll(re))addParentBinding(file,imp,match[1])
     }
   }
-  function visitElement(node:ElementNode){
+  function visitElement(node:ElementNode,outer:ReadonlySet<string>=new Set()){
+    const locals=new Set(outer)
+    for(const p of node.props){
+      if(p.type!==NodeTypes.DIRECTIVE||!p.exp||(p.name!=='for'&&p.name!=='slot'))continue
+      const names=p.name==='for'?p.exp.loc.source.split(/\s+(?:in|of)\s+/)[0]:p.exp.loc.source
+      for(const id of names.match(/[\w$]+/g)??[])locals.add(id)
+    }
     if(node.tag==='slot'){
       parseSlotOutlet(node)
-      for(const child of node.children)if(child.type===NodeTypes.ELEMENT)visitElement(child)
+      for(const child of node.children)if(child.type===NodeTypes.ELEMENT)visitElement(child,locals)
       return
     }
     const imp=componentImport(node.tag,file.imports)
     const isComponent=node.tag!=='template'&&(imp||/^[A-Z]|-/.test(node.tag))
     if(!isComponent){
-      for(const child of node.children)if(child.type===NodeTypes.ELEMENT)visitElement(child)
+      for(const child of node.children)if(child.type===NodeTypes.ELEMENT)visitElement(child,locals)
       return
     }
     const usage:TemplateUsage={tag:node.tag,...locate(node.loc.start.offset),props:[],events:[],slots:[]}
@@ -540,14 +546,14 @@ function parseVue(source:string,file:Omit<ParsedFile,'path'>){
       if(prop.name==='bind'&&prop.arg?.type===NodeTypes.SIMPLE_EXPRESSION&&prop.arg.isStatic){
         const name=prop.arg.content
         if(imp&&/^[\w$]+(?:\.[\w$]+)*$/.test(expression))addParentBinding(file,imp,name)
-        if(!['class','style','key','ref','is'].includes(name))usage.props.push({name,expression,...position})
+        if(!['class','style','key','ref','is'].includes(name))usage.props.push({name,expression,...position,local:locals.has(expression.split(/[.(]/)[0])})
       }else if(prop.name==='model'){
         let name='modelValue'
         if(prop.arg){
           if(prop.arg.type!==NodeTypes.SIMPLE_EXPRESSION||!prop.arg.isStatic||!prop.arg.content)continue
           name=prop.arg.content
         }
-        usage.props.push({name,expression,...position})
+        usage.props.push({name,expression,...position,local:locals.has(expression.split(/[.(]/)[0])})
         usage.events.push({name:'update:'+name,expression,...position})
         if(imp&&/^[\w$]+(?:\.[\w$]+)*$/.test(expression))addParentBinding(file,imp,name)
       }else{
@@ -567,11 +573,11 @@ function parseVue(source:string,file:Omit<ParsedFile,'path'>){
         if(slotDirective){
           const slot=parseSlotUse(child,slotDirective)
           if(slot){usage.slots.push(slot);addSlotScopeBindings(imp,slot)}
-          for(const grand of child.children)if(grand.type===NodeTypes.ELEMENT)visitElement(grand)
+          visitElement(child,locals)
           continue
         }
       }
-      visitElement(child)
+      visitElement(child,locals)
     }
   }
   for(const template of vue.tree.children){
@@ -960,15 +966,12 @@ export class ProjectRelationIndex {
     const key=camel(prop)
     const view=this.view(packageRoot)
     let result:{path:string;expression:string;line:number}|undefined
-    for(const file of this.parents.get(packageRoot)?.get(key)??[]){
-      if(file.path===childPath)continue
-      const imports=[...file.parentBindings.get(key)!].map(imp=>({...imp,targetPath:view.resolvedTargets.get(file.path)?.get(imp)}))
-      if(!imports.some(i=>i.targetPath===childPath))continue
-      for(const usage of file.templateUsages){
-        if(resolveComponentTarget(usage.tag,imports)!==childPath)continue
-        for(const {name,expression,line} of usage.props){
+    for(const uses of view.usagesByTarget.get(childPath)?.values()??[]){
+      for(const {parent:file,usage} of uses){
+        if(file.path===childPath)continue
+        for(const {name,expression,line,local} of usage.props){
           if(camel(name)!==key)continue
-          if(result||!/^[\w$]+(?:\.[\w$]+)*$/.test(expression))return
+          if(local||result||!/^[\w$]+(?:\.[\w$]+)*$|^[\w$]+\(\s*[\w$]+(?:\.[\w$]+)*\s*\)$/.test(expression))return
           result={path:file.path,expression,line}
         }
       }

@@ -92,9 +92,14 @@ export function renderPanel(title:string,notice:string,gap:string,sections:Secti
     '<button type="button" data-level="'+i+'" title="返回：'+escape(text)+'">'+escape(text)+'</button>').join('<span>›</span>')+'</nav>':''
   const origin=trail?'<div class="origin">'+escape(trail.origin.branch?.join(' › ')??'')+
     '<button type="button" data-id="'+(targets.push(trail.origin.row)-1)+'">'+escape(trail.origin.location)+'</button></div>':''
-  const groups=sections.map(section=>{
+  const edits:string[]=[]
+  const groups=sections.map((section,index)=>{
     const rows=section.entries.map(({row,label,location,role,visited,impact,basis},i)=>{
       const id=targets.push(row)-1
+      if(index===0&&section.inferred&&basis!=='待核实 · 未取证'){
+        const change=label.match(/^改([^：:\n]+)[：:]\s*(.+)$/u)
+        if(change)edits.push('<li><button type="button" data-id="'+id+'">'+escape(change[1])+' · '+escape(location)+'</button><div>'+escape(change[2])+'</div></li>')
+      }
       const guards=row.guards?.length?'<details class="more"><summary>取值条件</summary><code>'+row.guards.map(escape).join('<br>')+'</code></details>':''
       const content=section.inferred?(basis?'<small>'+escape(basis)+'</small> ':'')+explanation(label):escape(label)
       const number=section.inferred?'<span class="number">'+(role?roleName(role):i+1)+'</span>':''
@@ -103,7 +108,7 @@ export function renderPanel(title:string,notice:string,gap:string,sections:Secti
         '<div class="actions"><button type="button" data-id="'+id+'">'+escape(location)+'</button>'+drill+(impact?'<button type="button" data-impact="'+id+'">查下游</button>':'')+'</div></div></li>'
     })
     const body=section.inferred?branchList(section.entries,rows):rows.join('')
-    return '<details class="section" '+(section.expanded?'open':'')+'><summary>'+escape(section.title)+
+    return '<details class="section" '+(section.expanded&&!(index===0&&edits.length&&section.conclusion&&!section.entries.some(e=>e.branch?.length))?'open':'')+'><summary>'+escape(section.title)+
       '<span class="count">'+section.entries.length+'</span></summary><ol'+(section.inferred?' class="flow"':'')+'>'+body+'</ol></details>'
   }).join('')
   const html='<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'+
@@ -111,7 +116,8 @@ export function renderPanel(title:string,notice:string,gap:string,sections:Secti
     '<style nonce="'+nonce+'">'+css+'</style></head><body>'+
     navigation+(lesson?'<main class="lesson">'+lessonBody(lesson,targets)+'</main>':title?'<h1>'+escape(title)+'</h1>':'')+origin+
     (!lesson&&!trail&&sections.length?'<nav><button type="button" id="direction">切换方向 · 查看修改影响</button></nav>':'')+
-    (sections[0]?.inferred?'<div class="lead"><small>AI 推断</small>'+escape(sections[0].conclusion||'')+'</div>':'')+
+    (sections[0]?.inferred&&sections[0].conclusion?'<div class="lead"><small>AI 推断</small>'+escape(sections[0].conclusion)+'</div>':'')+
+    (edits.length?'<section class="edits"><strong>修改位置 · AI 建议</strong><ul>'+edits.join('')+'</ul></section>':'')+
     groups+
     (gap?'<details class="gap" '+(sections[0]?.inferred?'':'open')+'><summary>尚未确认</summary><div>'+escape(gap)+'</div></details>':'')+
     (notice&&!lesson?(sections[0]?.inferred?'<details class="notice"><summary>本地分析提示</summary>'+escape(notice)+'</details>':'<div class="notice" role="status">'+escape(notice)+'</div>'):'')+
@@ -133,7 +139,8 @@ const css=[
   '.lesson .answer{margin:0 0 10px 1em}.lesson summary::marker{color:var(--vscode-descriptionForeground)}',
   '.lesson code{font-size:.95em}.lesson :not(pre)>code{padding:1px 3px;border-radius:3px;background:var(--vscode-textCodeBlock-background,rgba(128,128,128,.14));color:var(--vscode-textPreformat-foreground,inherit)}',
   '.lesson pre{margin:6px 0 14px;padding:9px 10px;white-space:pre-wrap;line-height:1.55;background:var(--vscode-textCodeBlock-background,rgba(128,128,128,.12));border-radius:4px}',
-  '.lead{margin:4px 0 14px;line-height:1.65;user-select:text}.lead small{display:block;color:var(--vscode-descriptionForeground);font-size:.9em;margin-bottom:3px}',
+  '.edits{margin:0 0 14px;line-height:1.55}.edits ul{list-style:none;padding:0;margin:5px 0}.edits li{padding:4px 0}.edits button{text-align:left;white-space:normal;overflow-wrap:anywhere}.edits li div{user-select:text}',
+  '.lead{white-space:pre-line;margin:4px 0 14px;line-height:1.65;user-select:text}.lead small{display:block;color:var(--vscode-descriptionForeground);font-size:.9em;margin-bottom:3px}',
   '.flow li{position:relative;border:0;padding:4px 0 12px}.flow .number{width:2.6em;flex:none;font-size:.9em;line-height:1.75;color:var(--vscode-descriptionForeground)}',
   '.flow .step+.step::before{content:"↓";position:absolute;left:0;width:2.34em;text-align:center;top:-1.1em;color:var(--vscode-descriptionForeground)}',
   '.flow .fork{display:block;padding:0 0 7px}.fork summary{padding:5px 0;color:var(--vscode-foreground)}.fork summary::marker{color:var(--vscode-textLink-foreground)}',
