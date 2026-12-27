@@ -12,6 +12,8 @@ export type WorkspaceToolsHost = {
   log:(message:string)=>void
   progress:{report(value:{message?:string}):void}
   cache:WorkspaceCache
+  depend?:(uri:string)=>void
+  coverage?:(text:string)=>void
 }
 
 export type WorkspaceToolset = {
@@ -26,12 +28,13 @@ export type WorkspaceToolset = {
   tools:AgentTools
 }
 
-export function createWorkspaceTools({root,signal,log,progress,cache}:WorkspaceToolsHost):WorkspaceToolset{
+export function createWorkspaceTools({root,signal,log,progress,cache,depend,coverage:report}:WorkspaceToolsHost):WorkspaceToolset{
   const rootUri=root.uri
   const rootPath=rootUri.fsPath
   const relPath=(uri:v.Uri)=>path.relative(rootPath,uri.fsPath).split(path.sep).join('/')
   const allowed=async(uri:v.Uri)=>uri.scheme==='file'&&await inScope(rootPath,uri.fsPath)
   function snippet(d:v.TextDocument,offset:number,range?:{start:number;end:number}):Evidence{
+    depend?.(key(d.uri))
     const line=d.positionAt(offset).line,parts=[]
     const first=range?d.positionAt(range.start).line:Math.max(0,line-4)
     const last=range?Math.min(first+31,d.positionAt(range.end).line):Math.min(d.lineCount-1,line+4)
@@ -39,6 +42,7 @@ export function createWorkspaceTools({root,signal,log,progress,cache}:WorkspaceT
     return {uri:key(d.uri),path:relPath(d.uri),offset,line:line+1,snippet:parts.join('\n')}
   }
   function rangeSnippet(d:v.TextDocument,startLine:number,endLine:number):Evidence{
+    depend?.(key(d.uri))
     const parts=[]
     for(let i=startLine-1;i<endLine;i++)parts.push((i+1)+': '+d.lineAt(i).text.slice(0,300))
     return {uri:key(d.uri),path:relPath(d.uri),offset:d.offsetAt(new v.Position(startLine-1,0)),line:startLine,snippet:parts.join('\n')}
@@ -186,6 +190,7 @@ export function createWorkspaceTools({root,signal,log,progress,cache}:WorkspaceT
       let readable=false
       try{readable=await inDocScope(rootPath,uri.fsPath)}catch{}
       if(!readable)throw Error('无法读取业务文档：'+normalized)
+      depend?.(key(uri))
       return {rel:normalized,uri,d:await v.workspace.openTextDocument(uri)}
     }
     const rel=cleanPath(relInput)
@@ -196,6 +201,7 @@ export function createWorkspaceTools({root,signal,log,progress,cache}:WorkspaceT
     let readable=false
     try{readable=await allowed(uri)}catch{}
     if(!readable)throw Error('无法读取该源码文件：'+rel)
+    depend?.(key(uri))
     return {rel,uri,d:await v.workspace.openTextDocument(uri)}
   }
   async function sourceFiles(){
@@ -238,11 +244,17 @@ export function createWorkspaceTools({root,signal,log,progress,cache}:WorkspaceT
     progress.report({message:(op==='definition'?'定义：':'引用：')+input.symbol})
     log('查询 '+op+' '+input.symbol+' · '+rel+':'+input.line+':'+(column+1))
     const cacheKey=rootPath+'|'+op+'|'+rel+'|'+input.line+'|'+input.symbol
-    const rows=await cache.get('lookups',cacheKey,async()=>{
-      const found=await symbolPreview(rootPath,op,d,offset,()=>!signal.aborted)
+    const {rows,coverage}=await cache.get('lookups',cacheKey,async()=>{
+      let coverage=''
+      const found=await symbolPreview(rootPath,op,d,offset,()=>!signal.aborted,{onLimit:(n,total)=>coverage='预览 '+n+' 处，原始返回 '+total+' 处（未过滤）。'})
       signal.throwIfAborted()
-      return found.map(({file,offset})=>op==='definition'?definitionSnippet(file,offset):snippet(file,offset))
+      return {coverage,rows:found.map(({file,offset})=>op==='definition'?definitionSnippet(file,offset):snippet(file,offset))}
     })
+    for(const row of rows)depend?.(row.uri)
+    if(coverage){
+      log(coverage)
+      report?.(input.symbol+' · '+coverage)
+    }
     log('返回 '+rows.length+' 个位置：'+rows.map(r=>(r.path??r.uri)+':'+r.line).join('、'))
     return rows
   }
@@ -277,6 +289,8 @@ export function createWorkspaceTools({root,signal,log,progress,cache}:WorkspaceT
         if(hits.length>40){hits=hits.slice(0,40);truncated=true}
         hits=await addHitContext(hits)
         log('搜索 '+query+(prefix?' · '+prefix:'')+'（rg）→ '+hits.length+' 处'+(truncated?'（已截断）':''))
+        for(const hit of hits)depend?.(key(v.Uri.file(path.resolve(rootPath,hit.path))))
+        if(truncated)report?.('搜索结果已截断，可能还有未查看的使用点。')
         return {hits,truncated}
       }
       const hits:{path:string;line:number;text:string}[]=[]
@@ -296,6 +310,8 @@ export function createWorkspaceTools({root,signal,log,progress,cache}:WorkspaceT
       }
       const detailed=await addHitContext(hits)
       log('搜索 '+query+(prefix?' · '+prefix:'')+'（内置）→ '+detailed.length+' 处'+(truncated?'（已截断）':''))
+      for(const hit of detailed)depend?.(key(v.Uri.file(path.resolve(rootPath,hit.path))))
+      if(truncated)report?.('搜索结果已截断，可能还有未查看的使用点。')
       return {hits:detailed,truncated}
     },
     async read(filePath,startLine,endLine,symbol,blocks=1){
@@ -326,9 +342,11 @@ export function createWorkspaceTools({root,signal,log,progress,cache}:WorkspaceT
       const references=await lookupTool('references',input)
       const rows=[...definition,...references]
       const unique=rows.filter((row,index)=>rows.findIndex(other=>other.uri===row.uri&&other.offset===row.offset&&other.line===row.line)===index)
+      if(unique.length>8)report?.(input.symbol+' · 合并查询仅提供 8 / '+unique.length+' 处位置。')
       return unique.slice(0,8)
     },
     async resolve(filePath,line){
+      if(/\.md$/i.test(filePath))throw Error('文档不是源码')
       const {d}=await openTool(filePath)
       if(!Number.isInteger(line)||line<1||line>d.lineCount)throw Error('行号超出文件范围（1-'+d.lineCount+'）')
       return rangeSnippet(d,line,line)

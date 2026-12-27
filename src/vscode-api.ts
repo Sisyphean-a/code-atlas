@@ -10,10 +10,10 @@ export const locations=async (cmd:string,d:v.TextDocument,offset:number)=>{
 }
 
 // 本地与模型共用位置预览预算，不为高频符号打开整个工程的引用文件。
-export async function symbolPreview(root:string,op:'definition'|'references',d:v.TextDocument,offset:number,alive:()=>boolean){
-  const rows:{file:v.TextDocument;offset:number}[]=[]
+export async function symbolPreview(root:string,op:'definition'|'references',d:v.TextDocument,offset:number,alive:()=>boolean,options:{all?:boolean;onLimit?:(shown:number,total:number)=>void}={}){
+  const rows:{file:v.TextDocument;offset:number;imported:boolean}[]=[]
   if(!alive())return rows
-  const refs=op==='references',limit=refs?6:4
+  const refs=op==='references',limit=options.all?Infinity:refs?6:4
   const found=await locations(refs?'vscode.executeReferenceProvider':'vscode.executeDefinitionProvider',d,offset)
   if(!alive())return rows
   const origin=d.positionAt(offset)
@@ -42,15 +42,19 @@ export async function symbolPreview(root:string,op:'definition'|'references',d:v
     }
     // 先找满实际使用，再按提供方顺序用静态导入补足空位。
     if(matches?.(range.start)){
-      if(imports.length<limit)imports.push(hit)
+      if(!options.all&&imports.length<limit)imports.push(hit)
     }else selected.push(hit)
-    if(selected.length===limit)break
+    if(selected.length===limit){
+      if(seen.size<found.length)options.onLimit?.(limit,found.length)
+      break
+    }
   }
-  for(const {uri,range} of selected.concat(imports).slice(0,limit)){
+  for(const hit of selected.concat(imports).slice(0,limit)){
+    const {uri,range}=hit
     if(!alive())break
     const file=await v.workspace.openTextDocument(uri)
     if(!alive())break
-    rows.push({file,offset:file.offsetAt(range.start)})
+    rows.push({file,offset:file.offsetAt(range.start),imported:imports.includes(hit)})
   }
   return rows
 }

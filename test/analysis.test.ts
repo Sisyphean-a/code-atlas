@@ -1,6 +1,7 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {typescriptTarget,requiredProps,bindings,visible,interpolation,groupFindings} from '../src/analysis'
+import {typescriptTarget,traceIntent,vueScriptTarget,elementChoices,requiredProps,bindings,visible,interpolation,groupFindings} from '../src/analysis'
+import {vueSource} from '../src/vue-source'
 import {exportedFunction,localComputed,lookupResult,collectionRules,collectionSource,rules} from '../src/value-rules'
 
 test('TS 同行同名的声明、成员调用和读取按光标位置区分，拒绝非符号选区',()=>{
@@ -117,4 +118,192 @@ test('本地导入只确认具名导出的实现，不采用同名内部函数',
   assert.equal(exportedFunction(s.replace('export ',''),'label'),undefined)
   assert.equal(exportedFunction(s.replace('export ','export default '),'label'),undefined)
   assert.equal(exportedFunction(s,'unknown'),undefined)
+})
+
+test('Vue script setup 与同内容 TS 的目标、声明标记和意图一致',()=>{
+  const code=[
+    "import {api} from './api'",
+    'const label = api.label',
+    'function run(input){ return api.save(label, input) }',
+    'const view = computed(() => label)'
+  ].join('\n')
+  const page='<template><button>{{ label }}</button></template>\n<script setup lang="ts">\n'+code+'\n</script>'
+  const vue=vueSource(page),base=page.indexOf(code)
+  const spots=[
+    code.indexOf('label'),
+    code.indexOf('run'),
+    code.indexOf('input'),
+    code.indexOf('save'),
+    code.indexOf('view'),
+    code.indexOf('label',code.indexOf('computed'))
+  ]
+  for(const at of spots){
+    const expected=typescriptTarget(code,at)
+    assert.ok(expected)
+    const actual=vueScriptTarget(page,base+at,vue)
+    assert.deepEqual(actual,{...expected,offset:base+expected.offset})
+    assert.equal(traceIntent(page,base+at,vue),expected.intent)
+  }
+  assert.equal(vueScriptTarget(page,0,vue),undefined)
+  assert.equal(vueScriptTarget(page,page.indexOf('label',page.indexOf('<template')),vue),undefined)
+})
+
+test('整元素按实际绑定、事件和内容拆成单项方向，支持自闭合与外围空白',()=>{
+  const source=[
+    '<script setup lang="ts">',
+    'const canEdit = ref(true)',
+    'function submit(){ api.save() }',
+    '</script>',
+    '<template>',
+    '  <button',
+    '    v-if="canEdit"',
+    '    :disabled="task.busy"',
+    '    :title="panel.label"',
+    '    @click="submit">',
+    '    {{ buttonLabel }}',
+    '  </button>',
+    '  <input v-model="form.name" :disabled="!task.busy" class="field" @focus="open" />',
+    '</template>'
+  ].join('\n')
+  const tpl=source.indexOf('<template>')
+  const start=source.indexOf('  <button'),end=source.indexOf('  </button>')+'  </button>'.length
+  const choices=elementChoices(source,start,end)
+  assert.deepEqual(choices.map(c=>({symbol:c.symbol,offset:c.offset,intent:c.intent})),[
+    {symbol:'canEdit',offset:source.indexOf('canEdit',tpl),intent:'显示条件'},
+    {symbol:'task.busy',offset:source.indexOf('task',tpl),intent:'禁用条件'},
+    {symbol:'panel.label',offset:source.indexOf('panel',tpl),intent:'数据来源'},
+    {symbol:'submit',offset:source.indexOf('submit',tpl),intent:'执行流程'},
+    {symbol:'buttonLabel',offset:source.indexOf('buttonLabel',tpl),intent:'数据来源'}
+  ])
+  assert.deepEqual(choices.map(c=>c.label.split(' · ')[0]),['显示条件','禁用条件','属性','事件','文案'])
+
+  const inputStart=source.indexOf('  <input'),inputEnd=source.indexOf('/>',inputStart)+2
+  const input=elementChoices(source,inputStart,inputEnd+'\n'.length)
+  assert.deepEqual(input.map(c=>({symbol:c.symbol,offset:c.offset,intent:c.intent})),[
+    {symbol:'form.name',offset:source.indexOf('form',tpl),intent:'表单读写'},
+    {symbol:'task.busy',offset:source.lastIndexOf('task'),intent:'禁用条件'},
+    {symbol:'class',offset:source.indexOf('class',tpl),intent:'数据来源'},
+    {symbol:'open',offset:source.indexOf('open',tpl),intent:'执行流程'}
+  ])
+  assert.ok(choices.every(c=>source.slice(c.offset,c.offset+c.symbol.length)===c.symbol))
+})
+
+test('复杂绑定只返回可定位的实际标识符/路径，成员选择命中并保留根起点',()=>{
+  const source=[
+    '<script setup lang="ts">',
+    'const task = reactive({ busy: false, label: "" })',
+    'function save(){ api.save(task.label) }',
+    '</script>',
+    '<template>',
+    '<button v-if="!task.ready && canEdit" :disabled="count + 1 > 0" @click="() => actions.save()">保存</button>',
+    '<button :disabled="task.busy" @click="actions.submit" :title="panel?.title">{{ user.name }}</button>',
+    '</template>'
+  ].join('\n')
+  const tpl=source.indexOf('<template>')
+  const firstStart=source.indexOf('<button',tpl),firstEnd=source.indexOf('</button>',firstStart)+9
+  const first=elementChoices(source,firstStart,firstEnd)
+  assert.deepEqual(first.map(c=>({symbol:c.symbol,offset:c.offset,intent:c.intent})),[
+    {symbol:'task.ready',offset:source.indexOf('task.ready',tpl),intent:'显示条件'},
+    {symbol:'count',offset:source.indexOf('count',tpl),intent:'禁用条件'},
+    {symbol:'actions.save',offset:source.indexOf('actions.save',tpl),intent:'执行流程'},
+    {symbol:'保存',offset:source.indexOf('保存',tpl),intent:'数据来源'}
+  ])
+  for(const choice of first)assert.equal(source.slice(choice.offset,choice.offset+choice.symbol.length),choice.symbol)
+
+  const secondStart=source.indexOf('<button',firstEnd)
+  const pick=(word:string)=>{
+    const at=source.indexOf(word,secondStart)
+    const result=elementChoices(source,at,at+word.length)
+    assert.equal(result.length,1)
+    return result[0]
+  }
+  const disabled=pick('task.busy')
+  assert.equal(disabled.symbol,'task.busy')
+  assert.equal(disabled.offset,source.indexOf('task.busy',secondStart))
+  assert.equal(disabled.intent,'禁用条件')
+  assert.equal(pick('actions.submit').intent,'执行流程')
+  assert.equal(pick('actions.submit').offset,source.indexOf('actions',secondStart))
+  const title=pick('panel?.title')
+  assert.equal(title.symbol,'panel.title')
+  assert.equal(title.offset,source.indexOf('panel',secondStart))
+  assert.equal(title.intent,'数据来源')
+  assert.equal(pick('user.name').offset,source.indexOf('user',secondStart))
+  assert.equal(pick('user.name').intent,'数据来源')
+
+  const scriptStart=source.indexOf('<script setup')+'<script setup lang="ts">'.length
+  const memberAt=source.indexOf('task.label',scriptStart)
+  const member=elementChoices(source,memberAt,memberAt+'task.label'.length)
+  assert.deepEqual(member.map(c=>({symbol:c.symbol,offset:c.offset,intent:c.intent})),[{symbol:'task.label',offset:memberAt,intent:'数据来源'}])
+  const callAt=source.indexOf('api.save',scriptStart)
+  const call=elementChoices(source,callAt,callAt+'api.save'.length)
+  assert.equal(call[0].intent,'函数逻辑')
+  assert.equal(call[0].offset,callAt)
+
+  const fn=source.indexOf('function save',scriptStart),fnEnd=source.indexOf('}',fn)+1
+  assert.deepEqual(elementChoices(source,fn,fnEnd),[])
+  assert.deepEqual(elementChoices(source,source.indexOf('api.save(task.label)',scriptStart),source.indexOf('api.save(task.label)',scriptStart)+'api.save(task.label)'.length),[])
+  assert.deepEqual(elementChoices('function run(){ return task.busy }',0,35),[])
+  const arrowAt=source.indexOf('() => actions.save()',tpl)
+  assert.deepEqual(elementChoices(source,arrowAt,arrowAt+'() => actions.save()'.length),[])
+})
+
+test('纯 TS 文件只按完整成员表达式选区命中，不抢函数片段',()=>{
+  const source=[
+    '// api.save 注释',
+    'function run(){',
+    '  return api.save(task.label)',
+    '}',
+    'const label = api.save',
+    "const text = 'api.save'"
+  ].join('\n')
+  const pick=(word:string,from=0)=>{
+    const at=source.indexOf(word,from)
+    const result=elementChoices(source,at,at+word.length)
+    assert.equal(result.length,1)
+    return {at,choice:result[0]}
+  }
+  const call=pick('api.save',source.indexOf('return'))
+  assert.equal(call.choice.symbol,'api.save')
+  assert.equal(call.choice.offset,call.at)
+  assert.equal(call.choice.intent,'函数逻辑')
+  const member=pick('task.label',source.indexOf('return'))
+  assert.equal(member.choice.symbol,'task.label')
+  assert.equal(member.choice.offset,member.at)
+  assert.equal(member.choice.intent,'数据来源')
+  const read=pick('api.save',source.indexOf('const label'))
+  assert.equal(read.choice.intent,'数据来源')
+
+  const fn=source.indexOf('function run'),fnEnd=source.indexOf('}',fn)+1
+  assert.deepEqual(elementChoices(source,fn,fnEnd),[])
+  const callAt=source.indexOf('api.save(task.label)')
+  assert.deepEqual(elementChoices(source,callAt,callAt+'api.save(task.label)'.length),[])
+  assert.deepEqual(elementChoices(source,source.indexOf('api.save',source.indexOf('return')),source.indexOf('api.save',source.indexOf('return'))+3),[])
+  assert.deepEqual(elementChoices(source,source.indexOf('api.save',source.indexOf("'")),source.indexOf('api.save',source.indexOf("'"))+'api.save'.length),[])
+  assert.equal(elementChoices('function run(){ return task.busy }',0,35).length,0)
+})
+
+test('带前导注释的 SFC 仍可拆解元素并命中脚本成员表达式',()=>{
+  const source=[
+    '<!-- 页面注释 -->',
+    '<template>',
+    '  <button v-if="canEdit" @click="submit">保存</button>',
+    '</template>',
+    '<script setup lang="ts">',
+    'function submit(){ api.save() }',
+    '</script>'
+  ].join('\n')
+  const tpl=source.indexOf('<template>')
+  const start=source.indexOf('<button',tpl),end=source.indexOf('</button>',start)+9
+  const choices=elementChoices(source,start,end)
+  assert.deepEqual(choices.map(c=>({symbol:c.symbol,offset:c.offset,intent:c.intent})),[
+    {symbol:'canEdit',offset:source.indexOf('canEdit'),intent:'显示条件'},
+    {symbol:'submit',offset:source.indexOf('submit',tpl),intent:'执行流程'},
+    {symbol:'保存',offset:source.indexOf('保存'),intent:'数据来源'}
+  ])
+  const memberAt=source.indexOf('api.save')
+  const member=elementChoices(source,memberAt,memberAt+'api.save'.length)
+  assert.equal(member.length,1)
+  assert.equal(member[0].symbol,'api.save')
+  assert.equal(member[0].intent,'函数逻辑')
+  assert.equal(member[0].offset,memberAt)
 })

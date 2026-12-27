@@ -6,11 +6,12 @@ import {askJson} from './model-json'
 export const readBlockLines=120
 export type Evidence = {
   uri:string;path?:string;offset:number;line:number;snippet:string
+  relations?:{line:number;label:string}[]
   forks?:[number,number][];writes?:number[];handler?:[number,number];exits?:number[];jumps?:{line:number;target:string}[]
 }
 export type SearchHit = { path:string; line:number; text:string; context?:string }
 export type SearchResult = { hits:SearchHit[]; truncated:boolean }
-export type TraceNode = {text:string;role?:TraceRole;branch?:string[]}
+export type TraceNode = {text:string;basis?:string;role?:TraceRole;branch?:string[]}
 export type Focus = {symbol:string;intent:string;column:number}|{node:TraceNode;intent:string;via:{path:string;line:number}[];upstream?:{path:string;line:number}[]}
 export type ParentContext = { prop:string; field:string; usage:Evidence }
 
@@ -18,7 +19,7 @@ type StepLocation={uri:string;line:number;branch?:string[]}
 // 只在同一层追踪内比较条件名。换层后分支编号、名称和文件编号都可能重新分配。
 export function continuationLines(hops:{steps:StepLocation[];chosen:StepLocation}[],prefetch:Map<string,Set<number>>){
   const lines=new Map<string,Set<number>>()
-  const unrelated=new Set<string>()
+  const unrelated=new Map<string,Set<number>>()
   function add(uri:string,n:number){
     let file=lines.get(uri)
     if(!file){
@@ -32,7 +33,8 @@ export function continuationLines(hops:{steps:StepLocation[];chosen:StepLocation
     const route=chosen.branch??[]
     for(const row of steps){
       if(row.branch?.some((label,i)=>i<route.length&&label!==route[i])){
-        unrelated.add(row.uri)
+        const rows=unrelated.get(row.uri)??new Set<number>()
+        rows.add(row.line);unrelated.set(row.uri,rows)
         continue
       }
       add(row.uri,row.line)
@@ -41,11 +43,11 @@ export function continuationLines(hops:{steps:StepLocation[];chosen:StepLocation
   // 先保已定位行，再带上注入、监听和处理函数的候选证据。兄弟分支独占的文件不继承。
   for(const [uri,rows] of prefetch){
     if(!lines.has(uri)&&unrelated.has(uri))continue
-    for(const n of rows)add(uri,n)
+    for(const n of rows)if(!unrelated.get(uri)?.has(n))add(uri,n)
   }
   for(const [uri,rows] of lines)for(const n of [...rows]){
     if(rows.size>=readBlockLines)break
-    for(let i=n-2;i<=n+2;i++)add(uri,i)
+    for(let i=n-2;i<=n+2;i++)if(!unrelated.get(uri)?.has(i))add(uri,i)
   }
   return lines
 }
@@ -105,7 +107,7 @@ function instruction(focus?:Focus,parent?:ParentContext){
     '{"action":"finish","summary":"一句中文结论","steps":[[1,10,"condition","","简短说明"]],"gap":""}',
     '每步固定五项：[文件编号,行号,kind,"条件路径","中文短语"]。文件编号是 context.file 或 hits.file，不是数组下标。kind 取 call 调用、effect 行为、request 接口、source 来源、transform 转换、condition 条件、pass 传递、use 使用。',
     '第4项直接填字符串，不建编号表。公共步骤填空字符串；分支写源码中的具体条件，同支连续排列并沿用同一条件。嵌套条件用 › 分隔，从外到内。分流前的判断和真正的汇合点才用公共路径。提前退出写触发退出而非继续执行的条件。',
-    'facts 按文件编号指向源码行：forks 每对动作来自 if/else 两侧，必须互斥。exits 是返回、抛错或异常处理位置，jumps 是候选路由。逐支核对改变去向的提前退出、异常、成功及二次触发，不能把跳转、调用结果合并成一句或把候选当作必经。',
+    'facts 按文件编号指向源码行：relations 是静态转换、条件等线索，不能直接当作运行时顺序。forks 每对动作来自互斥分支，必须分开。exits 是返回、抛错或异常处理位置，jumps 是候选路由。逐支核对改变去向的提前退出、异常、成功及二次触发，不能把跳转、调用结果合并成一句或把候选当作必经。',
     '只在缺少影响结论的证据时查询。片段行号不连续无需补全；不重复读取已给出的区间，不重新搜索已给出的函数。工具结果按行去重，见前文即表示已提供。独立查询一次合并为 {"actions":[...]}（最多4项），不可与 finish 混用。',
     '{"action":"read","file":1,"startLine":1,"endLine":60} 或用 symbol 指定唯一函数替代起止行。每段120行，长区间可借用空余动作位，按提示补读剩余部分。',
     '{"action":"search","query":"标识符或文字","path":"相对文件或目录"}。结果截断时缩小范围，无匹配时换关键词。上下文和命中片段可直接作为证据。',
@@ -194,11 +196,17 @@ export async function trace(start:Evidence,tools:AgentTools,ask:Ask,signal:Abort
   for(const {evidence,lines} of groups.values()){
     evidence.snippet=Array.from(lines).sort(([a],[b])=>a-b).map(([,row])=>row).join('\n')
   }
+  const observed=new Map<string,Set<number>>()
+  function observe(path:string,line:number){
+    const lines=observed.get(path)??new Set<number>()
+    lines.add(line);observed.set(path,lines)
+  }
   const sent=new Map<string,Map<number,string>>()
-  const paths:string[]=[]
+  const paths:string[]=[],numbers=new Map<string,number>()
   function fileNumber(path:string){
-    const index=paths.indexOf(path)
-    return index<0?paths.push(path):index+1
+    let index=numbers.get(path)
+    if(!index)numbers.set(path,index=paths.push(path))
+    return index
   }
   // 搜索、预取和补读只比较同一路径的当前内容。工具仍实际执行，不能按行号吞掉编辑后的源码。
   function freshLines(path:string,snippet:string){
@@ -207,20 +215,21 @@ export async function trace(start:Evidence,tools:AgentTools,ask:Ask,signal:Abort
     return snippet.split('\n').filter(row=>{
       const match=/^(\d+): (.*)$/.exec(row)
       if(!match)return true
-      const n=Number(match[1])
+      const n=Number(match[1]);observe(path,n)
       if(lines.get(n)===match[2])return false
       lines.set(n,match[2]);return true
     }).join('\n')
   }
   const describe=(e:Evidence)=>{
     const path=e.path??e.uri
+    observe(path,e.line)
     return {file:fileNumber(path),path,line:e.line,code:freshLines(path,e.snippet)}
   }
   const noNewCode='未新增源码。请根据前文直接 finish；如有具体缺口，仅查其他位置。'
   const messages:Message[]=[{role:'system',content:instruction(focus,parent)}]
   const seen:{source:Evidence;text:string}[]=[]
   const record=(source:Evidence,text:string)=>{
-    if(!seen.some(item=>item.source.uri===source.uri&&item.source.offset===source.offset&&item.source.line===source.line))seen.push({source,text})
+    if(!/\.md$/i.test(source.path??source.uri)&&!seen.some(item=>item.source.uri===source.uri&&item.source.offset===source.offset&&item.source.line===source.line))seen.push({source,text})
   }
   const partial=(gap:string):{summary:string;steps:(Evidence&TraceNode)[];gap:string}=>({summary:'',steps:seen.map(({source,text})=>({...source,text})),gap})
   async function runTool(action:Record<string,any>,blocks=4):Promise<{context:ReturnType<typeof describe>[];hits?:SearchHit[];feedback?:string}>{
@@ -244,6 +253,7 @@ export async function trace(start:Evidence,tools:AgentTools,ask:Ask,signal:Abort
           signal.throwIfAborted()
           let known=true
           nextHits=result.hits.map(hit=>{
+            observe(hit.path,hit.line)
             const before=sent.get(hit.path)?.get(hit.line)
             const context=hit.context&&freshLines(hit.path,hit.context)
             if(context||before?.trim().slice(0,240)!==hit.text)known=false
@@ -316,9 +326,9 @@ export async function trace(start:Evidence,tools:AgentTools,ask:Ask,signal:Abort
   }
   let context=initial.map(describe).filter((item,i)=>i<(parent?2:1)||item.code)
   const facts=extra.flatMap(e=>{
-    const {handler,forks,writes,exits,jumps}=e
-    if(!handler&&!forks?.length&&!writes?.length&&!exits?.length&&!jumps?.length)return []
-    return [{file:fileNumber(e.path??e.uri),handler,forks:forks?.length?forks:undefined,writes:writes?.length?writes:undefined,
+    const {handler,forks,writes,exits,jumps,relations}=e
+    if(!handler&&!forks?.length&&!writes?.length&&!exits?.length&&!jumps?.length&&!relations?.length)return []
+    return [{file:fileNumber(e.path??e.uri),handler,relations,forks:forks?.length?forks:undefined,writes:writes?.length?writes:undefined,
       exits:exits?.length?exits:undefined,jumps:jumps?.length?jumps.map(j=>j.line):undefined}]
   })
   let hits:SearchHit[]|undefined
@@ -398,10 +408,16 @@ export async function trace(start:Evidence,tools:AgentTools,ask:Ask,signal:Abort
         }
         const branch=labels.length?labels:undefined
         try{
+          if(/\.md$/i.test(file))throw Error('文档只能作为背景，请提供源码位置')
           const source=await tools.resolve(file,step.line)
+          if(/\.md$/i.test(source.path??source.uri))throw Error('文档不能作为源码步骤')
           signal.throwIfAborted()
           const role=typeof step.kind==='string'&&Object.hasOwn(roles,step.kind)?step.kind as TraceRole:undefined
-          steps.push({...source,line:step.line,role,branch,text:step.text.trim()})
+          const n=step.line
+          const fact=extra.find(e=>e.uri===source.uri&&(e.writes?.includes(n)||e.jumps?.some(j=>j.line===n)||e.relations?.some(r=>r.line===n)))
+          const basis=fact?.writes?.includes(n)?'本地写入':fact?.jumps?.some(j=>j.line===n)?'候选跳转':fact?.relations?.find(r=>r.line===n)?.label
+            ??(observed.get(source.path??source.uri)?.has(n)?'AI 推断':'待核实 · 未取证')
+          steps.push({...source,line:n,role,branch,basis,text:step.text.trim()})
         }catch(e){
           signal.throwIfAborted()
           error=at+'源码位置无法核实：'+reason(e)
@@ -447,7 +463,14 @@ export async function trace(start:Evidence,tools:AgentTools,ask:Ask,signal:Abort
         }
       }
       const summary=action.summary
-      return {steps,summary:typeof summary==='string'?summary.trim():'',gap:action.gap==null?'模型未说明是否还有未核实的环节。':gap}
+      const gaps=[action.gap==null?'模型未说明是否还有未核实的环节。':gap]
+      const unknown=steps.filter(s=>s.basis==='待核实 · 未取证')
+      if(unknown.length)gaps.push('仅核对到位置，未取得关联证据：'+unknown.map(s=>(s.path??s.uri)+':'+s.line).join('、'))
+      for(const e of extra)for(const pair of e.forks??[]){
+        const missing=pair.filter(n=>!steps.some(s=>s.uri===e.uri&&s.line===n&&s.role!=='condition'))
+        if(missing.length)gaps.push((e.path??e.uri)+' 未覆盖分支行：'+missing.join('、'))
+      }
+      return {steps,summary:typeof summary==='string'&&!unknown.length?summary.trim():'',gap:gaps.filter(Boolean).join('\n')}
     }
     if(Array.isArray(action.actions)){
       if(!action.actions.length||action.actions.length>4){

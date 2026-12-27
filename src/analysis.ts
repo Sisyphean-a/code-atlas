@@ -1,5 +1,5 @@
 import ts from 'typescript'
-import { NodeTypes } from '@vue/compiler-dom'
+import { NodeTypes, type DirectiveNode, type ElementNode, type TemplateChildNode } from '@vue/compiler-dom'
 import {vueSource} from './vue-source'
 
 // 只绑定现有语法树，不访问文件系统，也不跟随 import 或加载标准库。
@@ -21,9 +21,7 @@ function unwrap(n:ts.Expression):ts.Expression {
   return n
 }
 
-// 只接受真实标识符，避免把注释、字符串或同一行的另一个同名符号作为起点。
-export function typescriptTarget(source:string,start:number,end=start){
-  const file=syntax(source)
+function targetIn(file:ts.SourceFile,base:number,start:number,end:number){
   function find(node:ts.Node):ts.Identifier|undefined{
     if(start<node.pos||end>node.end)return
     if(ts.isIdentifier(node)){
@@ -45,10 +43,38 @@ export function typescriptTarget(source:string,start:number,end=start){
   const init=declaration&&'initializer' in parent&&parent.initializer?unwrap(parent.initializer):undefined
   const fn=declaration&&(ts.isFunctionLike(parent)||!!init&&(ts.isArrowFunction(init)||ts.isFunctionExpression(init)))
   const intent=fn||call?'函数逻辑':declaration?'数据去向':'数据来源'
-  return {prop:id.getText(file),offset:id.getStart(file),intent,declaration}
+  return {prop:id.getText(file),offset:base+id.getStart(file),intent,declaration}
+}
+
+// 只接受真实标识符，避免把注释、字符串或同一行的另一个同名符号作为起点。
+export function typescriptTarget(source:string,start:number,end=start){
+  return targetIn(syntax(source),0,start,end)
+}
+
+// Vue 的脚本块必须按块内语法树定位，否则模板标签会干扰解析或偏移。
+export function vueScriptTarget(source:string,offset:number,vue=vueSource(source)){
+  for(const block of vue.tree.children){
+    if(block.type!==NodeTypes.ELEMENT||block.tag!=='script')continue
+    const body=block.children[0]?.loc
+    if(!body||offset<body.start.offset||offset>body.end.offset)continue
+    const file=vue.script(block)
+    if(!file)return
+    const local=offset-body.start.offset
+    return targetIn(file,body.start.offset,local,local)
+  }
+}
+
+function directiveIntent(prop:DirectiveNode){
+  if(prop.name==='on')return '执行流程'
+  if(prop.name==='if'||prop.name==='else-if'||prop.name==='show')return '显示条件'
+  if(prop.name==='bind'&&prop.arg?.type===NodeTypes.SIMPLE_EXPRESSION&&prop.arg.content==='disabled')return '禁用条件'
+  if(prop.name==='model')return '表单读写'
+  return '数据来源'
 }
 
 export function traceIntent(source:string,offset:number,vue=vueSource(source)){
+  const script=vueScriptTarget(source,offset,vue)
+  if(script)return script.intent
   const root=vue.tree
   function visit(nodes:typeof root.children):string|undefined{
     for(const node of nodes){
@@ -57,15 +83,214 @@ export function traceIntent(source:string,offset:number,vue=vueSource(source)){
         if(prop.type!==NodeTypes.DIRECTIVE||!prop.exp)continue
         const loc=prop.exp.loc
         if(offset<loc.start.offset||offset>=loc.end.offset)continue
-        if(prop.name==='on')return '执行流程'
-        if(prop.name==='if'||prop.name==='else-if'||prop.name==='show')return '显示条件'
-        if(prop.name==='bind'&&prop.arg?.type===NodeTypes.SIMPLE_EXPRESSION&&prop.arg.content==='disabled')return '禁用条件'
-        if(prop.name==='model')return '表单读写'
+        return directiveIntent(prop)
       }
       return visit(node.children)
     }
   }
   return visit(root.children)??'数据来源'
+}
+
+type Choice={label:string;symbol:string;offset:number;intent:string}
+
+export function elementChoices(text:string,start:number,end:number,parsed?:ReturnType<typeof vueSource>):Choice[]{
+  const sel=trimRange(text,start,end)
+  if(sel.start>=sel.end)return []
+  const head=text.trimStart()
+  const page=/^<!--/.test(head)||/^<(?:script|template|style)(?:\s|>)/i.test(head)
+  if(parsed||page){
+    const vue=parsed??vueSource(text)
+    const element=findElement(vue.tree.children,sel.start,sel.end,true)
+    if(element)return elementDirections(text,element)
+    const template=templateMemberContext(vue.tree.children,sel.start,sel.end)
+    if(template){
+      const file=ts.createSourceFile('template.ts',template.source,ts.ScriptTarget.Latest,true)
+      const node=findAccessNode(file,file,template.base,sel.start,sel.end)
+      if(node)return [memberChoice(node,file,template.base,text,sel.start,sel.end,template.intent)]
+    }
+    for(const block of vue.tree.children){
+      if(block.type!==NodeTypes.ELEMENT||block.tag!=='script')continue
+      const body=block.children[0]?.loc
+      if(!body||sel.start<body.start.offset||sel.end>body.end.offset)continue
+      const file=vue.script(block)
+      if(!file)continue
+      const node=findAccessNode(file,file,body.start.offset,sel.start,sel.end)
+      if(node)return [memberChoice(node,file,body.start.offset,text,sel.start,sel.end,memberIntent(node))]
+    }
+    return []
+  }
+  const file=ts.createSourceFile('input.ts',text,ts.ScriptTarget.Latest,true)
+  const node=findAccessNode(file,file,0,sel.start,sel.end)
+  return node?[memberChoice(node,file,0,text,sel.start,sel.end,memberIntent(node))]:[]
+}
+
+function trimRange(text:string,start:number,end:number){
+  start=Math.max(0,Math.min(start,text.length))
+  end=Math.max(start,Math.min(end,text.length))
+  while(start<end&&/\s/.test(text[start]))start++
+  while(end>start&&/\s/.test(text[end-1]))end--
+  return {start,end}
+}
+
+function findElement(nodes:TemplateChildNode[],start:number,end:number,root:boolean):ElementNode|undefined{
+  for(const node of nodes){
+    if(node.type!==NodeTypes.ELEMENT)continue
+    if(!(root&&['template','script','style'].includes(node.tag))&&node.loc.start.offset===start&&node.loc.end.offset===end)return node
+    const found=findElement(node.children,start,end,false)
+    if(found)return found
+  }
+}
+
+function templateMemberContext(nodes:TemplateChildNode[],start:number,end:number):{source:string;base:number;intent:string}|undefined{
+  for(const node of nodes){
+    if(node.type===NodeTypes.ELEMENT){
+      for(const prop of node.props){
+        if(prop.type!==NodeTypes.DIRECTIVE||!prop.exp)continue
+        const loc=prop.exp.loc
+        if(loc.start.offset<=start&&end<=loc.end.offset)return {source:loc.source,base:loc.start.offset,intent:directiveIntent(prop)}
+      }
+      const found=templateMemberContext(node.children,start,end)
+      if(found)return found
+    }else if(node.type===NodeTypes.INTERPOLATION){
+      const loc=node.content.loc
+      if(loc.start.offset<=start&&end<=loc.end.offset)return {source:loc.source,base:loc.start.offset,intent:'数据来源'}
+    }else if('children' in node&&Array.isArray(node.children)){
+      const found=templateMemberContext(node.children as TemplateChildNode[],start,end)
+      if(found)return found
+    }
+  }
+}
+
+function findAccessNode(file:ts.SourceFile,node:ts.Node,base:number,start:number,end:number):ts.PropertyAccessExpression|undefined{
+  if(!ts.isSourceFile(node)){
+    const left=base+node.getStart(file),right=base+node.end
+    if(end<left||start>right)return
+    if(left===start&&right===end&&ts.isPropertyAccessExpression(node))return node
+    if(start<left||end>right)return
+  }
+  let found:ts.PropertyAccessExpression|undefined
+  node.forEachChild(child=>{if(!found)found=findAccessNode(file,child,base,start,end)})
+  return found
+}
+
+function propertyPath(node:ts.PropertyAccessExpression){
+  const parts:string[]=[]
+  let current:ts.Expression=node
+  while(ts.isPropertyAccessExpression(current)){
+    if(!ts.isIdentifier(current.name))return
+    parts.unshift(current.name.text)
+    current=current.expression
+  }
+  if(!ts.isIdentifier(current))return
+  parts.unshift(current.text)
+  return {symbol:parts.join('.'),root:current}
+}
+
+function memberChoice(node:ts.PropertyAccessExpression,file:ts.SourceFile,base:number,text:string,start:number,end:number,intent:string):Choice{
+  const path=propertyPath(node)
+  const target=path?{symbol:path.symbol,offset:base+path.root.getStart(file)}:expressionTarget(text.slice(start,end),start)
+  const symbol=target?.symbol??path?.symbol??node.getText(file)
+  const offset=target?.offset??base+node.getStart(file)
+  return {label:intent+' · '+symbol,symbol,offset,intent}
+}
+
+function memberIntent(node:ts.PropertyAccessExpression){
+  let callee:ts.Node=node
+  while(ts.isParenthesizedExpression(callee.parent)||ts.isNonNullExpression(callee.parent))callee=callee.parent
+  const parent=callee.parent
+  return (ts.isCallExpression(parent)||ts.isNewExpression(parent))&&parent.expression===callee?'函数逻辑':'数据来源'
+}
+
+function expressionTarget(expression:string,base:number){
+  const trimmed=expression.trim()
+  if(!trimmed)return
+  const start=base+expression.length-expression.trimStart().length
+  if(/^[$A-Za-z_][\w$]*(?:\??\.[$A-Za-z_][\w$]*)*$/.test(trimmed)){
+    return {symbol:trimmed.replace(/\?\./g,'.'),offset:start}
+  }
+  function first(node:ts.Node,file:ts.SourceFile,prefix:number):{symbol:string;offset:number}|undefined{
+    if(ts.isIdentifier(node))return {symbol:node.text,offset:start+node.getStart(file)-prefix}
+    if(ts.isPropertyAccessExpression(node)){
+      const path=propertyPath(node)
+      if(path)return {symbol:path.symbol,offset:start+path.root.getStart(file)-prefix}
+    }
+    if(ts.isArrowFunction(node)||ts.isFunctionExpression(node))return node.body?first(node.body,file,prefix):undefined
+    if(ts.isPropertyAssignment(node))return first(node.initializer,file,prefix)
+    let found:ReturnType<typeof first>
+    node.forEachChild(child=>{if(!found)found=first(child,file,prefix)})
+    return found
+  }
+  const wrapped='('+trimmed+')'
+  const wrappedFile=ts.createSourceFile('expression.ts',wrapped,ts.ScriptTarget.Latest,true)
+  let found=first(wrappedFile,wrappedFile,1)
+  if(!found){
+    const plain=ts.createSourceFile('expression.ts',trimmed,ts.ScriptTarget.Latest,true)
+    found=first(plain,plain,0)
+  }
+  return found??{symbol:trimmed,offset:start}
+}
+
+function collectChoices(text:string,element:ElementNode,choices:Choice[]){
+  for(const prop of element.props){
+    if(prop.type===NodeTypes.ATTRIBUTE){
+      if(prop.name==='disabled')choices.push({label:'禁用条件 · disabled',symbol:'disabled',offset:prop.loc.start.offset,intent:'禁用条件'})
+      else choices.push({label:'属性 · '+prop.name,symbol:prop.name,offset:prop.loc.start.offset,intent:'数据来源'})
+      continue
+    }
+    if(prop.type!==NodeTypes.DIRECTIVE||!prop.exp)continue
+    const expression=prop.exp.loc
+    const binding=prop.name==='for'?expression.source.match(/^.*?\s+(?:in|of)\s+/s)?.[0]??'':''
+    const target=expressionTarget(expression.source.slice(binding.length),expression.start.offset+binding.length)
+    if(!target)continue
+    const arg=prop.arg?.type===NodeTypes.SIMPLE_EXPRESSION?prop.arg.content:undefined
+    const intent=directiveIntent(prop)
+    if(intent==='显示条件'){
+      choices.push({label:'显示条件 · '+target.symbol,...target,intent})
+    }else if(intent==='禁用条件'){
+      choices.push({label:'禁用条件 · '+target.symbol,...target,intent})
+    }else if(prop.name==='on'){
+      const event=arg?arg+' · ':''
+      choices.push({label:'事件 · '+event+target.symbol,...target,intent:'执行流程'})
+    }else if(prop.name==='model'){
+      choices.push({label:'表单读写 · '+target.symbol,...target,intent:'表单读写'})
+    }else if(prop.name==='text'||prop.name==='html'){
+      choices.push({label:'文案 · '+target.symbol,...target,intent:'数据来源'})
+    }else if(prop.name==='bind'){
+      const name=arg??'绑定'
+      choices.push({label:'属性 · '+name+(arg&&arg!==target.symbol?' · '+target.symbol:''),...target,intent:'数据来源'})
+    }else if(prop.name==='for'){
+      choices.push({label:'列表 · '+target.symbol,...target,intent:'数据来源'})
+    }else{
+      choices.push({label:'指令 · '+prop.name+' · '+target.symbol,...target,intent:'数据来源'})
+    }
+  }
+  collectChildren(text,element.children,choices)
+}
+
+function collectChildren(text:string,children:TemplateChildNode[],choices:Choice[]){
+  for(const child of children){
+    if(child.type===NodeTypes.ELEMENT){
+      collectChoices(text,child,choices)
+    }else if(child.type===NodeTypes.TEXT){
+      const {start,end}=trimRange(text,child.loc.start.offset,child.loc.end.offset)
+      if(start>=end)continue
+      const symbol=text.slice(start,end)
+      const brief=symbol.replace(/\s+/g,' ').trim()
+      choices.push({label:'文案 · '+(brief.length>24?brief.slice(0,24)+'…':brief),symbol,offset:start,intent:'数据来源'})
+    }else if(child.type===NodeTypes.INTERPOLATION){
+      const loc=child.content.loc
+      const target=expressionTarget(loc.source,loc.start.offset)
+      if(target)choices.push({label:'文案 · '+target.symbol,...target,intent:'数据来源'})
+    }else if('children' in child&&Array.isArray(child.children)){
+      collectChildren(text,child.children as TemplateChildNode[],choices)
+    }
+  }
+}
+
+function elementDirections(text:string,element:ElementNode){
+  const choices:Choice[]=[]
+  collectChoices(text,element,choices)
+  return choices
 }
 
 // 只沿实际解构调用和直接返回的字段寻找实现，不跨模块猜同名函数。

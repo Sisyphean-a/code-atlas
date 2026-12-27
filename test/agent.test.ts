@@ -133,14 +133,34 @@ test('同一行的预览值和采集事件分别追踪，只有转交不算执�
   assert.equal(effect.steps[0].role,'effect')
 })
 
+test('模型路径别名按工具核实后的源码位置匹配取证记录',async()=>{
+  const tools=workspace({resolve:async()=>start})
+  const result=await trace(start,tools,async()=>JSON.stringify({action:'finish',summary:'展示',steps:[['./src/Page.vue',5,'use','','使用文案']],gap:''}),new AbortController().signal)
+  assert.equal(result.summary,'展示');assert.equal(result.gap,'')
+})
+
+test('文档只可作背景；未取证的真实位置不能支撑结论，遗漏互斥侧必须明确',async()=>{
+  let calls=0
+  const answer=await trace(start,workspace(),async messages=>{
+    assert.ok(++calls<=2)
+    if(calls===2)assert.match(JSON.parse(messages.at(-1)!.content).feedback,/文档/)
+    return JSON.stringify({action:'finish',summary:'已确认支付',steps:[[calls===1?'.codestable/architecture/INDEX.md':'other.ts',1,'request','','支付']],gap:''})
+  },new AbortController().signal,undefined,undefined,undefined,undefined,[{...start,forks:[[6,8]]}])
+  assert.equal(answer.summary,'')
+  assert.match(answer.gap,/other.ts:1/)
+  assert.match(answer.gap,/6、8/)
+})
+
 test('节点深入沿每层选中的路径继承证据，保留公共、嵌套和注入位置，排除兄弟专属文件',()=>{
   const first={uri:'home',line:10,branch:['多选']}
   const next={uri:'confirm',line:7,branch:['确认']}
   const result=continuationLines([
-    {chosen:first,steps:[{uri:'index',line:5},first,{uri:'single',line:3,branch:['单选']},{uri:'batch',line:40,branch:['多选','确认']}]},
+    {chosen:first,steps:[{uri:'index',line:5},first,{uri:'home',line:11,branch:['单选']},{uri:'single',line:3,branch:['单选']},{uri:'batch',line:40,branch:['多选','确认']}]},
     {chosen:next,steps:[next,{uri:'cancel',line:11,branch:['取消']}]}
-  ],new Map([['single',new Set([2,3])],['injection',new Set([80])],['batch',new Set(Array.from({length:200},(_,i)=>i+100))]]))
+  ],new Map([['home',new Set([10,11,13])],['single',new Set([2,3])],['injection',new Set([80])],['batch',new Set(Array.from({length:200},(_,i)=>i+100))]]))
   for(const [file,line] of [['home',10],['index',5],['confirm',7],['batch',40],['injection',80]] as const)assert.ok(result.get(file)?.has(line))
+  assert.ok(!result.get('home')?.has(11))
+  assert.ok(result.get('home')?.has(9)&&result.get('home')?.has(13))
   assert.ok(!result.has('single')&&!result.has('cancel'))
   assert.ok(result.get('batch')!.size<=120)
 })
@@ -149,7 +169,7 @@ test('紧凑步骤核对文件和条件编号；仅纠正 gap 后仍保留完整
   const branches=[['多选'],['多选','确认']]
   const actions=[
     {steps:[[1,8,'effect',3,'错误分支']],branches,gap:''},
-    {steps:[[2,8,'effect',1,'错误文件']],branches,gap:''},
+    {steps:[[3,8,'effect',1,'错误文件']],branches,gap:''},
     {summary:'多选确认后提交',branches,steps:[[1,6,'condition',0,'校验'],[1,8,'effect',1,'弹窗'],['src/batch.ts',15,'request',2,'提交']],gap:[]},
     {gap:'服务端未知'}
   ]
@@ -158,7 +178,10 @@ test('紧凑步骤核对文件和条件编号；仅纠正 gap 后仍保留完整
     if(calls)assert.ok(JSON.parse(messages.at(-1)!.content).feedback)
     assert.ok(calls<actions.length)
     return JSON.stringify({action:'finish',...actions[calls++]})
-  },new AbortController().signal)
+  },new AbortController().signal,undefined,undefined,undefined,undefined,[
+    {...start,snippet:'6: check()\n8: open()'},
+    {...start,uri:'file:///demo/src/batch.ts',path:'src/batch.ts',line:15,snippet:'15: submit()'}
+  ])
   assert.equal(answer.gap,'服务端未知')
   assert.equal(answer.summary,'多选确认后提交')
   assert.deepEqual(answer.steps.map(s=>[s.path,s.line,s.role,s.branch]),[
@@ -187,7 +210,7 @@ test('错误条件编号和非法嵌套路径只需重发归属，不可改写�
     {routes:['','甲 ›  › 乙']},
     {routes:['','条件A'],file:999}
   ]
-  const result=await trace(start,workspace(),async messages=>{
+  const result=await trace({...start,snippet:'5: check()\n6: proceed()'},workspace(),async messages=>{
     if(replies.length<3)assert.match(JSON.parse(messages.at(-1)!.content).feedback,/routes/)
     assert.ok(replies.length)
     return JSON.stringify({action:'finish',...replies.shift()})

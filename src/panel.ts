@@ -8,7 +8,7 @@ export interface Section {
   conclusion?:string
   title:string
   expanded:boolean
-  entries:{row:Finding; label:string; location:string; role?:TraceRole; branch?:string[]; visited?:boolean}[]
+  entries:{row:Finding; label:string; location:string; role?:TraceRole; branch?:string[]; visited?:boolean; impact?:boolean; basis?:string}[]
   inferred?:boolean
 }
 
@@ -93,14 +93,14 @@ export function renderPanel(title:string,notice:string,gap:string,sections:Secti
   const origin=trail?'<div class="origin">'+escape(trail.origin.branch?.join(' › ')??'')+
     '<button type="button" data-id="'+(targets.push(trail.origin.row)-1)+'">'+escape(trail.origin.location)+'</button></div>':''
   const groups=sections.map(section=>{
-    const rows=section.entries.map(({row,label,location,role,visited},i)=>{
+    const rows=section.entries.map(({row,label,location,role,visited,impact,basis},i)=>{
       const id=targets.push(row)-1
       const guards=row.guards?.length?'<details class="more"><summary>取值条件</summary><code>'+row.guards.map(escape).join('<br>')+'</code></details>':''
-      const content=section.inferred?explanation(label):escape(label)
+      const content=section.inferred?(basis?'<small>'+escape(basis)+'</small> ':'')+explanation(label):escape(label)
       const number=section.inferred?'<span class="number">'+(role?roleName(role):i+1)+'</span>':''
       const drill=section.inferred?'<button type="button" class="drill" data-drill="'+id+'" aria-label="'+(visited?'查看已追踪结果':'继续追踪')+'：'+escape(label)+'">'+(visited?'查看结果':'继续追踪')+'</button>':''
       return '<li class="step">'+number+'<div class="body"><div class="copy">'+content+'</div>'+guards+
-        '<div class="actions"><button type="button" data-id="'+id+'">'+escape(location)+'</button>'+drill+'</div></div></li>'
+        '<div class="actions"><button type="button" data-id="'+id+'">'+escape(location)+'</button>'+drill+(impact?'<button type="button" data-impact="'+id+'">查下游</button>':'')+'</div></div></li>'
     })
     const body=section.inferred?branchList(section.entries,rows):rows.join('')
     return '<details class="section" '+(section.expanded?'open':'')+'><summary>'+escape(section.title)+
@@ -110,13 +110,14 @@ export function renderPanel(title:string,notice:string,gap:string,sections:Secti
     '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'nonce-'+nonce+'\'; script-src \'nonce-'+nonce+'\'; base-uri \'none\'; form-action \'none\'">'+
     '<style nonce="'+nonce+'">'+css+'</style></head><body>'+
     navigation+(lesson?'<main class="lesson">'+lessonBody(lesson,targets)+'</main>':title?'<h1>'+escape(title)+'</h1>':'')+origin+
+    (!lesson&&!trail&&sections.length?'<nav><button type="button" id="direction">切换方向 · 查看修改影响</button></nav>':'')+
     (sections[0]?.inferred?'<div class="lead"><small>AI 推断</small>'+escape(sections[0].conclusion||'')+'</div>':'')+
     groups+
     (gap?'<details class="gap" '+(sections[0]?.inferred?'':'open')+'><summary>尚未确认</summary><div>'+escape(gap)+'</div></details>':'')+
     (notice&&!lesson?(sections[0]?.inferred?'<details class="notice"><summary>本地分析提示</summary>'+escape(notice)+'</details>':'<div class="notice" role="status">'+escape(notice)+'</div>'):'')+
     '<script nonce="'+nonce+'">const api=acquireVsCodeApi(),send=data=>api.postMessage({revision:'+revision+',...data});'+
     'document.addEventListener("click",e=>{const button=e.target.closest("button");if(!button)return;const {id,drill,level}=button.dataset;'+
-    'if(button.id==="adjust")send({adjust:true});else if(level!==undefined)send({level:Number(level)});'+
+    'if(button.id==="direction")send({direction:true});else if(button.dataset.impact!==undefined)send({impact:true,id:Number(button.dataset.impact)});else if(button.id==="adjust")send({adjust:true});else if(level!==undefined)send({level:Number(level)});'+
     'else if(drill!==undefined)send({drill:true,id:Number(drill)});else if(id!==undefined)send({id:Number(id)})})</script></body></html>'
   return {html,targets}
 }

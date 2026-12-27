@@ -102,7 +102,7 @@ test('关系索引提取组件 props、事件、属性赋值和接口且跨包�
 
   const parentMatches=index.lookup('ec-20',{path:'ec-20/src/views/Parent.vue',line:7,symbol:'label'})
   assert.ok(parentMatches.some(match=>match.path==='ec-20/src/views/Parent.vue'&&match.line===3&&match.relation==='definition'))
-  assert.ok(parentMatches.some(match=>match.path==='ec-20/src/views/Parent.vue'&&match.line===7&&match.relation==='prop'&&match.label.includes('label')))
+  assert.ok(parentMatches.some(match=>match.path==='ec-20/src/views/Parent.vue'&&match.line===7&&match.relation==='prop'&&match.consumer===true&&match.label.includes('label')))
   assert.ok(parentMatches.every(match=>match.path.startsWith('ec-20/')))
 
   const fieldMatches=index.lookup('ec-20',{path:'ec-20/src/components/Child.vue',line:3,symbol:'amountText'})
@@ -205,4 +205,116 @@ test('增量更新和删除只影响对应包的文件关系',()=>{
   assert.ok(!index.lookup('ec-20',{path:'ec-20/src/components/Child.vue',line:3,symbol:'otherField'}).some(match=>match.path==='ec-20/src/services/map.ts'))
   assert.equal(index.count('ec-20'),2)
   assert.equal(index.count('ec-18'),3)
+})
+
+test('同名函数未触发事件时不按事件名寻找父监听，真实触发仍然定位',()=>{
+  const index=new ProjectRelationIndex()
+  const child=`<script setup lang="ts">
+const emit=defineEmits(['submit'])
+function submit(){}
+function confirm(){emit('submit')}
+</script>`
+  index.updateFile('app','app/Child.vue',child)
+  index.updateFile('app','app/View.vue',`<script setup>import Child from './Child.vue'</script><template><Child @submit="onSubmit"/></template>`)
+  const quiet=index.lookup('app',{path:'app/Child.vue',symbol:'submit'})
+  assert.ok(!quiet.some(match=>match.path==='app/View.vue'&&match.relation==='event'))
+  assert.ok(index.lookup('app',{path:'app/Child.vue',symbol:'confirm'}).some(match=>match.path==='app/View.vue'&&match.listener==='onSubmit'&&match.consumer===true))
+})
+
+test('interface/type 宏与可解析导入类型声明 props 和 events',()=>{
+  const index=new ProjectRelationIndex(),childPath='app/Child.vue',typesPath='app/contracts.ts'
+  index.updateFile('app',childPath,`<script setup lang="ts">
+import type {Props,Emits} from './contracts'
+const props=defineProps<Props>()
+const emit=defineEmits<Emits>()
+function send(){emit('save')}
+</script>`)
+  index.updateFile('app',typesPath,`export interface Props { orderId:string }
+export type Emits = { (e:'save'):void }`)
+  index.updateFile('app','app/View.vue',`<script setup>import Child from './Child.vue'</script><template><Child :order-id="row.id" @save="persist"/></template>`)
+  const hits=index.lookup('app',{path:childPath,symbol:'orderId'})
+  assert.ok(hits.some(match=>match.path===typesPath&&match.relation==='propDecl'))
+  assert.ok(hits.some(match=>match.path==='app/View.vue'&&match.relation==='prop'&&match.label.includes('order-id')))
+  assert.ok(index.lookup('app',{path:childPath,symbol:'send'}).some(match=>match.path==='app/View.vue'&&match.listener==='persist'))
+  index.updateFile('app',typesPath,`export interface Props { orderId:string; title:string }
+export type Emits = { (e:'save'):void; (e:'close'):void }`)
+  assert.ok(index.lookup('app',{path:childPath,symbol:'title'}).some(match=>match.path===typesPath&&match.relation==='propDecl'))
+})
+
+test('v-model:title 和 defineModel 生成属性与更新事件，动态参数不建立静态关系',()=>{
+  const index=new ProjectRelationIndex(),childPath='app/Child.vue'
+  const child=`<script setup lang="ts">
+const title=defineModel<string>('title')
+const value=defineModel()
+</script>`
+  index.updateFile('app',childPath,child)
+  index.updateFile('app','app/View.vue',`<script setup>import Child from './Child.vue'</script>
+<template><Child v-model:title="title" v-model:[field]="value"/></template>`)
+  const titleHits=index.lookup('app',{path:childPath,symbol:'title'})
+  assert.ok(titleHits.some(match=>match.path==='app/View.vue'&&match.relation==='prop'&&match.label.includes('title')))
+  assert.ok(titleHits.some(match=>match.path===childPath&&match.relation==='propDecl'))
+  assert.ok(index.parentFiles('app',childPath,'title').includes('app/View.vue'))
+  assert.ok(!index.lookup('app',{path:childPath,symbol:'modelValue'}).some(match=>match.path==='app/View.vue'&&match.label.includes('modelValue')))
+  assert.equal(vueEventAt(child,child.indexOf("'title'")+1)?.prop,'update:title')
+  const dynamic=`<script setup>import Child from './Child.vue'</script>
+<template><Child v-model:[field]="value" :[prop]="value" @[event]="handler"/></template>`
+  index.updateFile('app','app/Dynamic.vue',dynamic)
+  assert.equal(vueEventAt(dynamic,dynamic.indexOf('[event]')),undefined)
+  const target=vueEventAt(child,child.indexOf("'title'")+1)!
+  assert.ok(index.lookup('app',{path:childPath,line:2,symbol:target.prop,event:target.event}).some(match=>match.path==='app/View.vue'))
+})
+
+test('接口识别排除 router/image 并识别 request({url})',()=>{
+  const index=new ProjectRelationIndex(),file='app/api.ts'
+  index.updateFile('app',file,`router.push('/admin')
+image('/banner.png')
+request({url:'/api/orders'})
+request('/api/list')`)
+  const apis=index.lookup('app',{path:file,symbol:'request',limit:20}).filter(match=>match.relation==='api')
+  assert.ok(apis.some(match=>match.label.includes('/api/orders')))
+  assert.ok(apis.some(match=>match.label.includes('/api/list')))
+  assert.ok(!apis.some(match=>match.label.includes('/admin')||match.label.includes('/banner')))
+})
+
+test('插槽作用域传值与组件标签双向 lookup 关联父子文件',()=>{
+  const index=new ProjectRelationIndex(),childPath='app/Child.vue'
+  index.updateFile('app',childPath,`<script setup lang="ts">
+const current=row.value
+</script><template><slot name="item" :entry="current" :label="current.name"/></template>`)
+  index.updateFile('app','app/View.vue',`<script setup lang="ts">import Child from './Child.vue'</script>
+<template><Child><template #item="{ entry }">{{ entry.name }}</template></Child></template>`)
+  const childHits=index.lookup('app',{path:childPath,symbol:'entry'})
+  assert.ok(childHits.some(match=>match.path==='app/View.vue'&&match.relation==='slotProp'&&match.consumer===true&&match.label.includes('entry')))
+  const valueHits=index.lookup('app',{path:childPath,symbol:'current'})
+  assert.ok(valueHits.some(match=>match.path===childPath&&match.relation==='slotProp'&&match.label.includes('entry')))
+  const parentHits=index.lookup('app',{path:'app/View.vue',symbol:'entry'})
+  assert.ok(parentHits.some(match=>match.path===childPath&&match.relation==='slotProp'&&match.label.includes('entry')))
+  assert.ok(parentHits.some(match=>match.path==='app/View.vue'&&match.relation==='slotProp'&&match.consumer===true))
+  assert.ok(index.lookup('app',{path:'app/View.vue',symbol:'Child'}).some(match=>match.path===childPath&&match.relation==='component'))
+})
+
+test('provide/inject 只返回唯一祖先的静态 provider',()=>{
+  const index=new ProjectRelationIndex()
+  index.updateFile('app','app/Grand.vue',`<script setup lang="ts">
+import {provide} from 'vue'
+import Parent from './Parent.vue'
+provide('theme', 'dark')
+if(cond) provide('ignored', 'x')
+</script><template><Parent/></template>`)
+  index.updateFile('app','app/Parent.vue',`<script setup lang="ts">
+import Child from './Child.vue'
+</script><template><Child/></template>`)
+  index.updateFile('app','app/Child.vue',`<script setup lang="ts">
+const value=inject('theme')
+</script>`)
+  index.updateFile('app','app/Other.vue',`<script setup lang="ts">import {provide} from 'vue';provide('theme','other')</script>`)
+  assert.deepEqual(index.provider('app','app/Child.vue','theme'),{path:'app/Grand.vue',line:4,expression:"'dark'"})
+  assert.equal(index.provider('app','app/Child.vue','ignored'),undefined)
+  assert.equal(index.provider('app','app/Child.vue','missing'),undefined)
+  index.updateFile('app','app/Parent.vue',`<script setup lang="ts">
+import {provide} from 'vue'
+import Child from './Child.vue'
+provide('theme', theme)
+</script><template><Child/></template>`)
+  assert.equal(index.provider('app','app/Child.vue','theme'),undefined)
 })

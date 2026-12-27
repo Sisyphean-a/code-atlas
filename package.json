@@ -60,6 +60,7 @@
       { "command": "codeAtlas.setApiKey", "category": "Code Atlas", "title": "设置 API Key" },
       { "command": "codeAtlas.clearApiKey", "category": "Code Atlas", "title": "清除当前地址的 API Key" },
       { "command": "codeAtlas.showTraceLog", "category": "Code Atlas", "title": "查看追踪日志" },
+      { "command": "codeAtlas.direction", "category": "Code Atlas", "title": "切换方向或查看修改影响", "icon": "$(references)" },
       { "command": "codeAtlas.deepTrace", "category": "Code Atlas", "title": "深度追踪", "icon": "$(telescope)" },
       {
         "command": "codeAtlas.explore",
@@ -118,6 +119,7 @@
         }
       ],
       "view/title": [
+        { "command": "codeAtlas.direction", "when": "view == codeAtlas.paths", "group": "navigation@1" },
         { "command": "codeAtlas.deepTrace", "when": "view == codeAtlas.paths", "group": "navigation@0" },
         {
           "command": "codeAtlas.back",
@@ -158,6 +160,7 @@
     "check": "tsc --noEmit",
     "build": "npm run check && esbuild src/extension.ts --platform=node --target=node20 --bundle --external:vscode --outfile=dist/extension.cjs --legal-comments=eof",
     "test": "tsx --test test/*.test.ts",
+    "bench": "tsx test/benchmark.ts",
     "pack": "npm run build && vsce package --no-dependencies --allow-missing-repository --skip-license --out dist/code-atlas.vsix"
   },
   "devDependencies": {

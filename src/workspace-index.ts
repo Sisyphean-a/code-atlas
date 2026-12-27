@@ -5,6 +5,7 @@ import {readPathMappings} from './path-mappings'
 import {inScope} from './agent'
 import {key} from './vscode-api'
 import {flowContext} from './flow-context'
+import {NavigationIndex} from './navigation'
 import {valueContext} from './value-context'
 
 const SOURCE=/\.(?:vue|tsx?|jsx?)$/i
@@ -15,6 +16,7 @@ type Change = {
 }
 
 type PackageEntry = {
+  navigation:NavigationIndex
   index:ProjectRelationIndex
   ready:Promise<void>
   deferred:Map<string,v.Uri>
@@ -27,6 +29,11 @@ export class WorkspaceRelationIndex {
   private roots=new Map<string,Promise<string[]>>()
   private disposed=false
   private speculative?:string
+  private active?:()=>boolean
+  private cancelled(id:string){
+    if(this.speculative===id&&!this.active?.())this.dropPackage(id)
+    return !this.packages.has(id)
+  }
 
   // 只保留一个未被查询使用的预热包，切换工程时停止其后台读取。
   async warmup(root:v.WorkspaceFolder,uri:v.Uri,active:()=>boolean){
@@ -40,7 +47,7 @@ export class WorkspaceRelationIndex {
     const id=this.cacheKey(root,pkg)
     if(this.speculative&&this.speculative!==id)this.dropPackage(this.speculative)
     if(this.packages.has(id))return
-    this.speculative=id
+    this.active=active;this.speculative=id
     const entry=await this.ensurePackage(root,pkg,roots,true)
     if(this.packages.get(id)===entry)return entry.index.count(pkg)
   }
@@ -82,7 +89,11 @@ export class WorkspaceRelationIndex {
   }
   private async buildPackage(workspaceRoot:v.WorkspaceFolder,packageRoot:string,roots:string[],entry:PackageEntry){
     const packageUri=packageRoot?v.Uri.file(path.resolve(workspaceRoot.uri.fsPath,packageRoot)):workspaceRoot.uri
-    const found=await v.workspace.findFiles(new v.RelativePattern(packageUri,'**/*.{vue,ts,tsx,js,jsx}'),'**/{node_modules,dist,build,.git,.tmp,coverage}/**')
+    const nested=roots.filter(r=>r&&r!==packageRoot&&(!packageRoot||r.startsWith(packageRoot+'/'))&&/^[\w./-]+$/.test(r))
+    const ignored=['node_modules','dist','build','.git','.tmp','coverage'].map(dir=>'**/'+dir+'/**')
+    const exclude='{'+[...ignored,...nested.map(r=>r+'/**')].join(',')+'}'
+    const found=await v.workspace.findFiles(new v.RelativePattern(packageUri,'**/*.{vue,ts,tsx,js,jsx}'),
+      new v.RelativePattern(workspaceRoot,exclude))
     const components=new Map<string,v.Uri>()
     for(const uri of found){
       if(uri.scheme!=='file')continue
@@ -101,11 +112,15 @@ export class WorkspaceRelationIndex {
     // 限制并发文件读取，避免大包同时保留全部源码。语法树只在单文件解析时存活。
     const worker=async()=>{
       for(const [rel,uri] of queue){
-        if(this.packages.get(cacheKey)!==entry)return
+        if(this.cancelled(cacheKey)||this.packages.get(cacheKey)!==entry)return
         if(entry.pending.has(rel))continue
         try{
           if(!await inScope(root.uri.fsPath,uri.fsPath))continue
-          entry.index.updateFile(packageRoot,rel,await this.readText(uri,documents))
+          if(this.cancelled(cacheKey)||this.packages.get(cacheKey)!==entry)return
+          const text=await this.readText(uri,documents)
+          if(this.cancelled(cacheKey)||this.packages.get(cacheKey)!==entry)return
+          entry.index.updateFile(packageRoot,rel,text)
+          entry.navigation.update(rel,text)
         }catch(error){
           if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error
         }
@@ -117,7 +132,7 @@ export class WorkspaceRelationIndex {
     const cacheKey=this.cacheKey(workspaceRoot,packageRoot)
     let entry=this.packages.get(cacheKey)
     if(!entry){
-      entry={ready:Promise.resolve(),index:new ProjectRelationIndex(),pending:new Map(),deferred:new Map()}
+      entry={ready:Promise.resolve(),navigation:new NavigationIndex(),index:new ProjectRelationIndex(),pending:new Map(),deferred:new Map()}
       this.packages.set(cacheKey,entry)
       entry.ready=this.buildPackage(workspaceRoot,packageRoot,roots,entry)
     }
@@ -146,7 +161,9 @@ export class WorkspaceRelationIndex {
       if(this.roots.get(root)!==discovery)continue
       const packageRoot=packageRootForPath(roots,rel)
       // 前台查询接管预热任务，复用同一个 ready，之后不再因切换编辑器丢弃。
-      if(this.speculative===this.cacheKey(workspaceRoot,packageRoot))this.speculative=undefined
+      if(this.speculative===this.cacheKey(workspaceRoot,packageRoot)){
+        this.speculative=undefined;this.active=undefined
+      }
       const entry=await this.ensurePackage(workspaceRoot,packageRoot,roots,full)
       if(this.roots.get(root)!==discovery)continue
       const config=await readPathMappings(root,packageRoot,entry.config)
@@ -156,24 +173,30 @@ export class WorkspaceRelationIndex {
       }
       // 父文件也可能刚编辑；等待防抖中和已开始的更新，期间的新版本同样要处理。
       while(entry.pending.size)await Promise.all(Array.from(entry.pending.values(),change=>change.run()))
-      if(this.roots.get(root)===discovery)return {index:entry.index,packageRoot,rel}
+      if(this.roots.get(root)===discovery)return {index:entry.index,navigation:entry.navigation,packageRoot,rel}
     }
   }
-  async lookup(workspaceRoot:v.WorkspaceFolder,sourceUri:v.Uri,line:number,symbol?:string,event?:IndexLookup['event']):Promise<IndexMatch[]>{
+  async destinations(root:v.WorkspaceFolder,uri:v.Uri,targets:string[]){
+    const ready=await this.prepare(root,uri,true)
+    if(!ready)return []
+    const {navigation,index,packageRoot}=ready
+    return [...new Set(targets)].flatMap(target=>navigation.lookup(target,(from,spec)=>index.importPath(packageRoot,from,spec)).map(row=>({...row,target})))
+  }
+  async lookup(workspaceRoot:v.WorkspaceFolder,sourceUri:v.Uri,line:number,symbol?:string,event?:IndexLookup['event'],limit=10):Promise<IndexMatch[]>{
     const ready=await this.prepare(workspaceRoot,sourceUri,!event)
     if(!ready)return []
     const {index,packageRoot,rel}=ready
-    return index.lookup(packageRoot,{path:rel,line,symbol,event,limit:10})
+    return index.lookup(packageRoot,{path:rel,line,symbol,event,limit})
   }
   async valueContext(root:v.WorkspaceFolder,uri:v.Uri,expression:string,offset:number,read:(path:string)=>Promise<string|undefined>,usage?:{path:string;prop:string}){
     const ready=await this.prepare(root,uri,true)
     if(!ready)return []
     const {index,packageRoot,rel}=ready
-    return valueContext({path:rel,expression,offset},(from,spec)=>index.importPath(packageRoot,from,spec),read,usage,(child,prop)=>index.propSource(packageRoot,child,prop))
+    return valueContext({path:rel,expression,offset},(from,spec)=>index.importPath(packageRoot,from,spec),read,usage,(child,prop)=>index.propSource(packageRoot,child,prop),(path,key)=>index.provider(packageRoot,path,key))
   }
-  async listenerContext(root:v.WorkspaceFolder,uri:v.Uri,matches:IndexMatch[],read:(path:string)=>Promise<string|undefined>){
+  async listenerContext(root:v.WorkspaceFolder,uri:v.Uri,matches:IndexMatch[],read:(path:string)=>Promise<string|undefined>,entry?:string){
     const listeners=matches.flatMap(m=>m.listener?[{path:m.path,expression:m.listener}]:[])
-    if(!listeners.length)return []
+    if(!listeners.length&&!entry)return []
     const ready=await this.prepare(root,uri,true)
     if(!ready)return []
     // 补充同一父组件中的后续事件候选，仍沿用包内解析、8 个文件和每文件 120 行预算。
@@ -184,8 +207,10 @@ export class WorkspaceRelationIndex {
     }
     for(const match of matches)for(const event of ready.index.companionEvents(ready.packageRoot,match)){
       include(match.path,event.listenerLine)
+      if(!listeners.some(l=>l.path===match.path&&l.expression===event.expression))listeners.push({path:match.path,expression:event.expression})
       include(event.path,event.line)
     }
+    if(entry&&!listeners.length)listeners.push({path:ready.rel,expression:entry})
     const flow=await flowContext(listeners,(from,spec)=>ready.index.importPath(ready.packageRoot,from,spec),read,sites.keys())
     for(const [path,positions] of sites){
       const item=flow.find(row=>row.path===path)
@@ -201,7 +226,7 @@ export class WorkspaceRelationIndex {
       if(!lines.size)continue
       const sorted=[...lines].sort((a,b)=>a-b)
       if(item)item.lines=sorted
-      else flow.push({path,lines:sorted,handlers:[],forks:[],jumps:[],exits:[]})
+      else flow.push({path,lines:sorted,handlers:[],forks:[],jumps:[],exits:[],controls:[]})
     }
     return flow
   }
@@ -215,7 +240,7 @@ export class WorkspaceRelationIndex {
     return index.parentFiles(packageRoot,rel,prop).map(file=>v.Uri.joinPath(workspaceRoot.uri,file))
   }
   private dropPackage(cacheKey:string){
-    if(this.speculative===cacheKey)this.speculative=undefined
+    if(this.speculative===cacheKey){this.speculative=undefined;this.active=undefined}
     const entry=this.packages.get(cacheKey)
     if(!entry)return
     for(const change of entry.pending.values())if(change.timer)clearTimeout(change.timer)
@@ -268,10 +293,10 @@ export class WorkspaceRelationIndex {
         const text=!deleted&&await inScope(root,uri.fsPath)?await this.readText(uri):undefined
         // 读取过程中可能发生删除或再次编辑，旧任务不能覆盖新结果。
         if(entry.pending.get(rel)!==change)return
-        if(text===undefined)entry.index.removeFile(packageRoot,rel)
-        else entry.index.updateFile(packageRoot,rel,text)
+        if(text===undefined){entry.index.removeFile(packageRoot,rel);entry.navigation.remove(rel)}
+        else{entry.index.updateFile(packageRoot,rel,text);entry.navigation.update(rel,text)}
       }catch{
-        if(entry.pending.get(rel)===change)entry.index.removeFile(packageRoot,rel)
+        if(entry.pending.get(rel)===change){entry.index.removeFile(packageRoot,rel);entry.navigation.remove(rel)}
       }finally{
         if(entry.pending.get(rel)===change)entry.pending.delete(rel)
       }

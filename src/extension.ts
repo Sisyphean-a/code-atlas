@@ -3,7 +3,8 @@ import path from 'node:path'
 import {renderPanel,type Section,type LessonView,type Trail} from './panel'
 import {chatEndpoint,chatModel,generationParams} from './model'
 import {continuationLines,inScope,roleName,trace,type Evidence,type TraceNode} from './agent'
-import {typescriptTarget,traceIntent,interpolation,groupFindings,visible,type Finding,type Anchor} from './analysis'
+import {Relations,consumerInfo,type Relation} from './relations'
+import {vueScriptTarget,elementChoices,typescriptTarget,traceIntent,interpolation,groupFindings,visible,type Finding,type Anchor} from './analysis'
 import {explore} from './local-explore'
 import {selectFunction,teach,type LessonTarget,type Lesson} from './lesson'
 import {createWorkspaceTools} from './workspace-tools'
@@ -12,13 +13,13 @@ import {WorkspaceCache} from './workspace-cache'
 import {WorkspaceRelationIndex} from './workspace-index'
 import {vueSource,type VueSource} from './vue-source'
 import {vueEventAt,type IndexLookup,type IndexMatch} from './project-index'
-import {doc,key} from './vscode-api'
+import {doc,key,symbolPreview} from './vscode-api'
 
 const ns='codeAtlas.'
 
 type TraceRow=Finding&TraceNode&{line:number}
 type TracePage={steps:TraceRow[];summary:string;gap:string;parent?:TraceRow}
-type Entry={d:v.Uri;prop:string;offset:number;source:string;intent:string;event?:IndexLookup['event'];declaration?:boolean;lesson?:{target:LessonTarget;answer?:Lesson};scene?:string;focus?:Anchor;node?:TraceRow}
+type Entry={manual?:boolean;trail?:string[];d:v.Uri;prop:string;offset:number;source:string;intent:string;event?:IndexLookup['event'];declaration?:boolean;lesson?:{target:LessonTarget;answer?:Lesson};scene?:string;focus?:Anchor;node?:TraceRow}
 
 export function activate(ctx:v.ExtensionContext){
   const sub=ctx.subscriptions
@@ -65,8 +66,11 @@ export function activate(ctx:v.ExtensionContext){
   // 只保存原始预取的行号。深入时重新验证路径并从当前文档取行，不重放旧源码或模型回复。
   const prefetch=new Map<string,Set<number>>()
   const writeRows:TraceRow[]=[],jumpRows:TraceRow[]=[]
+  let dependencies=new Set<string>()
+  let graph=new Relations()
+  const details:TraceRow[]=[],destinationsByTarget=new Map<string,TraceRow[]>()
   function cancelJob(){job?.abort();job=undefined}
-  function stopTrace(){cancelJob();traces.clear();prefetch.clear();writeRows.length=0;jumpRows.length=0}
+  function stopTrace(){cancelJob();traces.clear();prefetch.clear();writeRows.length=0;jumpRows.length=0;details.length=0;destinationsByTarget.clear()}
   function parents(node:TraceRow|undefined){
     const path:(TraceRow|undefined)[]=[]
     while(node){node=traces.get(node)?.parent;path.push(node)}
@@ -93,6 +97,7 @@ export function activate(ctx:v.ExtensionContext){
       view.webview.options={enableScripts:true,localResourceRoots:[]}
       const listener=view.webview.onDidReceiveMessage(msg=>{
         if(panel!==view||msg?.revision!==revision)return
+        if(msg.direction===true&&result){void chooseDirection();return}
         if(msg.adjust===true&&current?.lesson&&result){void runModel('adjust');return}
         if(Number.isInteger(msg.level)){
           const path=parents(current?.node)
@@ -102,6 +107,11 @@ export function activate(ctx:v.ExtensionContext){
         if(!Number.isInteger(msg.id))return
         const row=targets[msg.id]
         if(!row)return
+        if(msg.impact===true&&current&&result){
+          const edge=graph.from({uri:key(current.d),offset:current.offset}).find(e=>e.to===row)
+          if(edge?.owner)void followImpact(edge)
+          return
+        }
         if(msg.drill===true){
           const step=traces.get(current?.node)?.steps.find(item=>item===row)
           if(!step||job)return
@@ -127,19 +137,32 @@ export function activate(ctx:v.ExtensionContext){
     if(!current||!result)return
     const {scene,node,prop}=current
     const view=traces.get(node)
-    const inferred=view?.steps??[],gap=view?.gap??''
+    const all=view?.steps??[],gap=view?.gap??''
+    const inferred=all.filter(r=>r.basis!=='待核实 · 未取证')
+    const pending=all.filter(r=>r.basis==='待核实 · 未取证')
     const sections:Section[]=[]
+    const anchor={uri:key(current.d),offset:current.offset}
+    function impacts(){
+      const byScene=graph.impact(anchor,scene)
+      for(const [title,list] of byScene)sections.push({title:title+' · 静态使用',expanded:current?.manual===true,
+        entries:list.map(({to,basis,line,owner})=>({...sourceItem(to,basis+' · '+to.text,line),impact:!!owner}))})
+    }
     // 静态位置单列，不当作依次执行的步骤；模型漏报的位置仍然可跳转。
     function localEvidence(){
+      if(pending.length)sections.push({title:'仅位置有效 · 关系未取证',expanded:true,entries:pending.map(r=>sourceItem(r,r.text,r.line))})
       if(node)return
-      for(const [title,rows] of [['本地状态写入',writeRows],['候选跳转',jumpRows]] as const){
+      impacts()
+      for(const [title,rows] of [['本地状态写入',writeRows],['候选跳转',jumpRows],['控制与转换依据',details]] as const){
         if(!rows.length)continue
         const missing=rows.some(w=>!inferred.some(step=>step.uri===w.uri&&step.line===w.line))
-        sections.push({title,expanded:missing,entries:rows.map(w=>sourceItem(w,w.text,w.line))})
+        sections.push({title,expanded:missing&&rows!==details,entries:rows.map(w=>sourceItem(w,w.text,w.line))})
       }
+      for(const [target,rows] of destinationsByTarget)sections.push({
+        title:'路由候选 · '+target,expanded:false,entries:rows.map(w=>sourceItem(w,w.text,w.line))
+      })
     }
     if(inferred.length||node){
-      const entries=inferred.map(r=>({...sourceItem(r,r.text,r.line),role:r.role,branch:r.branch,visited:traces.has(r)}))
+      const entries=inferred.map(r=>({...sourceItem(r,r.text,r.line),basis:r.basis,role:r.role,branch:r.branch,visited:traces.has(r)}))
       const keySteps=entries.filter(e=>e.role!=='pass'||e.branch?.length)
       if(entries.length)sections.push({title:node?'节点深入':current.intent,expanded:true,inferred:true,conclusion:view?.summary,entries:keySteps.length?keySteps:entries})
       if(keySteps.length&&keySteps.length<entries.length)sections.push({title:'完整传递路径',expanded:false,inferred:true,entries})
@@ -155,6 +178,11 @@ export function activate(ctx:v.ExtensionContext){
       return
     }
     localEvidence()
+    if(current.manual){
+      if(!['数据去向','修改影响'].includes(current.intent))append(current.intent+' · 本地位置',result.rows.slice(1),true)
+      display([...(current.trail??[]),prop].join(' › ')+' · '+current.intent+(scene?' · '+scene:''),result.warnings.join('\n'),sections)
+      return
+    }
     const groups=groupFindings(visible(result.rows,scene))
     for(const [name,values] of groups.scenes){
       const decision=values[0].guards?.[0]
@@ -186,7 +214,7 @@ export function activate(ctx:v.ExtensionContext){
     const root=v.workspace.getWorkspaceFolder(d.uri)
     if(!root||root.uri.scheme!=='file')return {rows,warnings:['请打开本地工程目录。']}
     if(!await inScope(root.uri.fsPath,d.uri.fsPath))return {rows,warnings:['起点不在可读源码范围内。']}
-    const matches=await relationIndex.lookup(root,d.uri,d.positionAt(e.offset).line+1,e.prop,e.event)
+    const matches=await relationIndex.lookup(root,d.uri,d.positionAt(e.offset).line+1,e.prop,e.event,Infinity)
     for(const hit of matches){
       if(id!==generation)return
       const uri=v.Uri.joinPath(root.uri,hit.path)
@@ -195,10 +223,98 @@ export function activate(ctx:v.ExtensionContext){
       const offset=file.offsetAt(new v.Position(hit.line-1,hit.column))
       rows.push({uri:key(uri),offset,text:hit.label,kind:'path'})
     }
-    return {rows,eventMatches:matches,warnings:rows.length>1?[]:['未找到同包内可静态确认的直接父子组件事件关系。']}
+    return {rows,eventMatches:matches.slice(0,10),warnings:rows.length>1?(matches.length>10?['共 '+matches.length+' 处关系，模型选取前 10 处候选。']:[]):['未找到同包内可静态确认的直接父子组件事件关系。']}
+  }
+  async function chooseDirection(){
+    const entry=current
+    if(!entry||!result)return
+    const choice=await v.window.showQuickPick(['数据来源','数据去向','写入位置','执行流程','修改影响'],{title:'切换探索方向 · 仅本地分析'})
+    if(!choice||entry!==current||!result)return
+    const e:Entry={d:entry.d,source:entry.source,prop:entry.prop,offset:entry.offset,intent:choice,manual:true,scene:entry.scene,event:entry.event}
+    remember(e);await run(e)
+  }
+  async function followImpact({to,owner}:Relation){
+    const entry=current
+    if(!entry||!owner)return
+    const file=await doc(to.uri)
+    if(entry!==current||!result)return
+    const e:Entry={d:file.uri,source:file.getText(),offset:owner.offset,prop:owner.name,manual:true,intent:'修改影响',trail:[...(entry.trail??[]),entry.prop],scene:entry.scene}
+    remember(e);await run(e)
+  }
+  async function manualQuery(d:v.TextDocument,e:Entry,id:number){
+    const root=v.workspace.getWorkspaceFolder(d.uri)
+    if(!root||!v.workspace.isTrusted||v.env.remoteName||!await inScope(root.uri.fsPath,d.uri.fsPath))throw Error('仅支持受信任的本地工程源码。')
+    const alive=()=>id===generation
+    const from={uri:key(d.uri),offset:e.offset}
+    const rows:Finding[]=[{...from,kind:'path',text:e.prop}],warnings:string[]=[]
+    const local=graph,deps=dependencies
+    const files=new Map<string,v.TextDocument>()
+    const read=async(rel:string)=>{
+      const uri=v.Uri.file(path.resolve(root.uri.fsPath,rel))
+      if(!alive()||!await inScope(root.uri.fsPath,uri.fsPath))return
+      deps.add(key(uri))
+      const file=files.get(rel)??await v.workspace.openTextDocument(uri)
+      files.set(rel,file);return file.getText()
+    }
+    function add(file:v.TextDocument,line:number,text:string,kind:Relation['kind'],basis:Relation['basis'],column=0){
+      if(line<1||line>file.lineCount||!alive())return
+      const to:Finding={uri:key(file.uri),offset:file.offsetAt(new v.Position(line-1,column)),text,kind:'path'}
+      local.add({from,to,kind,basis,line})
+      rows.push(to)
+    }
+    const impact=e.intent==='修改影响'||e.intent==='数据去向'
+    const line=d.positionAt(e.offset).line+1
+    if(impact||e.intent==='数据来源'){
+      const info=new Map<string,ReturnType<typeof consumerInfo>>()
+      const member=e.prop.includes('.')&&e.source.startsWith(e.prop,e.offset)?e.offset+e.prop.lastIndexOf('.')+1:e.offset
+      const refs=await symbolPreview(root.uri.fsPath,impact?'references':'definition',d,member,alive,{all:true})
+      for(const {file,offset} of refs){
+        const uri=key(file.uri),at=file.positionAt(offset)
+        if(uri===from.uri&&offset===e.offset)continue
+        if(!info.has(uri))info.set(uri,consumerInfo(file.fileName,file.getText()))
+        const {declaration,owner,guards,scene}=info.get(uri)!(offset)
+        if(impact&&declaration)continue
+        const to:Finding={uri,offset,kind:'path',guards,scene,text:file.lineAt(at.line).text.trim()}
+        local.add({from,to,kind:impact?'引用':'转换',basis:'语言服务',line:at.line+1,owner})
+        rows.push(to)
+      }
+    }
+    if(impact||e.intent==='执行流程'){
+      const hits=await relationIndex.lookup(root,d.uri,line,e.prop,e.event,Infinity)
+      for(const hit of hits){
+        if(impact?!hit.consumer:!hit.listener&&hit.relation!=='event')continue
+        if(await read(hit.path))add(files.get(hit.path)!,hit.line,hit.label,hit.relation==='event'?'监听':'传值','静态',hit.column)
+      }
+      if(impact)warnings.push('范围：语言服务的工作区引用及同包静态绑定；不含纯导入。动态分派、外部调用及未解析引用仍需核实。')
+      else{
+        const flow=await relationIndex.listenerContext(root,d.uri,hits,read,e.event?undefined:e.prop)
+        const targets:string[]=[]
+        for(const item of flow){
+          const file=files.get(item.path)!
+          for(const h of item.handlers)add(file,h.line,'候选实现 · '+h.name,'调用','候选')
+          for(const c of item.controls??[])add(file,c.line,c.label,'控制','静态')
+          for(const j of item.jumps){targets.push(j.target);add(file,j.line,'候选跳转 · '+j.target,'导航','候选')}
+        }
+        if(targets.length)for(const dest of await relationIndex.destinations(root,d.uri,targets)){
+          if(await read(dest.path))add(files.get(dest.path)!,dest.line,dest.target+' · '+dest.label,'导航','候选')
+        }
+      }
+    }else{
+      const values=await relationIndex.valueContext(root,d.uri,e.prop,e.offset,read)
+      for(const item of values){
+        const file=files.get(item.path)!
+        for(const w of item.writes)add(file,w.line,w.text,'写入','静态')
+        if(e.intent==='写入位置')continue
+        for(const t of item.transforms??[])add(file,t.line,t.label,'转换','静态')
+        for(const n of item.lines)if(!item.writes.some(w=>w.line===n))add(file,n,'候选 · '+file.lineAt(n-1).text.trim(),'转换','候选')
+      }
+    }
+    if(rows.length===1)warnings.push('没有找到其他可核实的位置，不代表没有影响。')
+    return {rows,warnings}
   }
   async function run(e:Entry,vue?:VueSource){
     stopTrace()
+    dependencies=new Set();graph=new Relations()
     const id=++generation
     current=e;result=undefined;display(e.prop,'正在分析…')
     try{
@@ -206,19 +322,35 @@ export function activate(ctx:v.ExtensionContext){
       const d=await v.workspace.openTextDocument(e.d)
       if(id!==generation)return
       if(d.getText()!==e.source){display(e.prop,'起点已改变，请重新选择源码位置。');return}
+      if(e.manual){
+        const local=await manualQuery(d,e,id)
+        if(id!==generation||!local)return
+        result=local;origin=e;draw();return local.rows
+      }
       const next=e.lesson
         ?{rows:[{uri:key(d.uri),offset:e.offset,text:e.prop,kind:'path' as const}],warnings:[]}
         :e.event?await eventLocations(d,e,id)
         :await explore(d,e,()=>id===generation,relationIndex,vue)
       if(!next||id!==generation)return
-      result=next;origin=e;draw()
+      result=next;origin=e
+      const analyses=new Map<string,ReturnType<typeof consumerInfo>>()
+      if(!e.lesson)for(const row of next.rows.slice(1)){
+        if(!row.text.startsWith('引用 · ')&&(!e.event||e.event.kind==='listener'))continue
+        const file=v.workspace.textDocuments.find(f=>key(f.uri)===row.uri)
+        if(!file)continue
+        if(!e.event&&!analyses.has(row.uri))analyses.set(row.uri,consumerInfo(file.fileName,file.getText()))
+        const use=analyses.get(row.uri)?.(row.offset)
+        if(use?.declaration)continue
+        graph.add({from:{uri:key(e.d),offset:e.offset},to:row,owner:use?.owner,kind:e.event?'监听':'引用',basis:e.event?'静态':'语言服务',line:file.positionAt(row.offset).line+1})
+      }
+      draw()
       return next.rows
     }catch(error){if(id===generation)display(e.prop,'无法完成查询：'+String(error))}
   }
   function remember(e:Entry){if(current)past.push(current);future.length=0;history.push(e);current=e}
   async function exploreAndTrace(e:Entry,vue?:VueSource,started=performance.now()){
     const rows=await run(e,vue)
-    if(!rows)return
+    if(!rows||e.manual)return rows
     await runModel(e.lesson?'lesson':'trace',started)
     return rows
   }
@@ -241,6 +373,13 @@ export function activate(ctx:v.ExtensionContext){
       }
     }
     if(!pos&&!selection.isEmpty&&!/^[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*$/u.test(d.getText(selection))){
+      const choices=elementChoices(source,d.offsetAt(selection.start),d.offsetAt(selection.end),vue)
+      if(choices.length){
+        const choice=choices.length===1?choices[0]:await v.window.showQuickPick(choices,{title:'选择要探索的内容'})
+        if(!choice||source!==d.getText())return
+        const e={d:d.uri,source,prop:choice.symbol,offset:choice.offset,intent:choice.intent,declaration:vue?undefined:false}
+        remember(e);return exploreAndTrace(e,vue,started)
+      }
       const target=selectFunction(source,d.offsetAt(selection.start),d.offsetAt(selection.end),vue)
       if(!target)return v.window.showWarningMessage('请在同一个函数内选中代码，或选中完整函数。')
       const e={d:d.uri,source,prop:target.name,offset:target.offset,intent:'函数逻辑',lesson:{target}}
@@ -251,6 +390,13 @@ export function activate(ctx:v.ExtensionContext){
       if(!target)return v.window.showWarningMessage('请将光标放在 TypeScript 标识符上，或完整选中一个名称。')
       const e={d:d.uri,source,...target}
       remember(e);return exploreAndTrace(e,undefined,started)
+    }
+    if(vue){
+      const target=vueScriptTarget(source,d.offsetAt(pos??selection.start),vue)
+      if(target){
+        const e={d:d.uri,source,...target}
+        remember(e);return exploreAndTrace(e,vue,started)
+      }
     }
     const col=interpolation(d.lineAt(p).text,p.character)
     const range=!pos&&!selection.isEmpty&&/^[A-Za-z_$][\w$]*$/.test(d.getText(selection))
@@ -264,6 +410,7 @@ export function activate(ctx:v.ExtensionContext){
     if(!current||!result||id!==generation)return
     remember({...current,focus:row});await show(row,id)
   })
+  command('direction',chooseDirection)
   command('filter',async (request?:unknown)=>{
     if(!result||!current)return
     const id=generation,choices=[...new Set(result.rows.flatMap(r=>r.scene?[r.scene]:[]))]
@@ -274,14 +421,14 @@ export function activate(ctx:v.ExtensionContext){
     return visible(result.rows,current.scene)
   })
   async function restore(e:Entry){
-    const reusable=result&&origin&&key(e.d)===key(origin.d)&&e.offset===origin.offset&&e.source===origin.source&&e.lesson===origin.lesson
+    const reusable=result&&origin&&key(e.d)===key(origin.d)&&e.offset===origin.offset&&e.source===origin.source&&e.lesson===origin.lesson&&e.intent===origin.intent&&e.manual===origin.manual
     if(e.node&&(!reusable||!traces.has(e.node)))e={...e,node:undefined,focus:undefined}
     if(reusable){
       if(current?.scene!==e.scene)stopTrace();else cancelJob()
       current=e;draw()
     }else await run(e)
     if(!result||current!==e)return
-    const rows=[...result.rows,...writeRows,...traces.get(e.node)?.steps??[]]
+    const rows=[...result.rows,...writeRows,...jumpRows,...details,...[...destinationsByTarget.values()].flat(),...traces.get(e.node)?.steps??[]]
     const target=reusable&&e.focus&&rows.some(r=>r.uri===e.focus!.uri&&r.offset===e.focus!.offset)
       ?e.focus:e.node??{uri:key(e.d),offset:e.offset}
     await show(target,generation)
@@ -388,7 +535,9 @@ export function activate(ctx:v.ExtensionContext){
     return v.window.withProgress({location:v.ProgressLocation.Notification,title:'Code Atlas · '+actionName,cancellable:true},async(progress,token)=>{
       const listener=token.onCancellationRequested(()=>controller.abort())
       try{
-        const workspace=createWorkspaceTools({root,signal,log,progress,cache})
+        const deps=dependencies
+        const coverage=new Set<string>()
+        const workspace=createWorkspaceTools({root,signal,log,progress,cache,depend:uri=>deps.add(uri),coverage:text=>coverage.add(text)})
         if(!await workspace.allowed(v.Uri.parse(pick.row.uri)))throw Error('起点不在可读源码范围内')
         const originDoc=await doc(pick.row.uri)
         if(id!==generation||job!==controller)return
@@ -411,12 +560,12 @@ export function activate(ctx:v.ExtensionContext){
           session.lesson.answer=answer
           draw();mark('更新面板');return answer.steps.length
         }
-        const start=node?workspace.definitionSnippet(originDoc,node.offset):workspace.snippet(originDoc,pick.row.offset)
+        const start=node?workspace.rangeSnippet(originDoc,node.line,node.line):workspace.snippet(originDoc,pick.row.offset)
         if(node&&start.line!==node.line)throw Error('节点位置已改变，请重新分析。')
         const column=originDoc.positionAt(pick.row.offset).character
         const token=originDoc.getWordRangeAtPosition(originDoc.positionAt(pick.row.offset),/[$\w]+/g)
         const selected=node?'':pick.row===usage?session.prop:token?originDoc.getText(token):''
-        const focus=selected&&(session.event||session.declaration!==undefined||/^[$\w]+$/.test(selected))?{symbol:selected,intent,column:column+1}:undefined
+        const focus=selected&&(session.event||session.declaration!==undefined||/^[$\w]+(?:\.[$\w]+)*$/.test(selected))?{symbol:selected,intent,column:column+1}:undefined
         let branch
         if(pick.row.binding){
           if(!await workspace.allowed(session.d))throw Error('使用位置不在可读源码范围内')
@@ -432,6 +581,7 @@ export function activate(ctx:v.ExtensionContext){
         function addJumps(file:v.TextDocument,jumps:NonNullable<Evidence['jumps']>){
           const uri=key(file.uri)
           for(const {line,target} of jumps){
+            if(jumpRows.some(row=>row.uri===uri&&row.line===line&&row.text===target))continue
             const offset=file.offsetAt(file.lineAt(line-1).range.start)
             jumpRows.push({uri,offset,line,text:target,kind:'path'})
           }
@@ -443,7 +593,9 @@ export function activate(ctx:v.ExtensionContext){
           const hops=route.map((parent,i)=>({steps:traces.get(parent)!.steps,chosen:route[i+1]??node}))
           const inherited=continuationLines(hops,prefetch)
           if(!await workspace.allowed(session.d))throw Error('原入口不在可读源码范围内')
-          const entry=workspace.snippet(await doc(key(session.d)),session.offset)
+          const first=await doc(key(session.d))
+          const firstLine=first.positionAt(session.offset).line+1
+          const entry=workspace.rangeSnippet(first,firstLine,firstLine)
           extras.push(entry)
           via.push({path:entry.path!,line:entry.line})
           for(const step of route){
@@ -483,8 +635,8 @@ export function activate(ctx:v.ExtensionContext){
           const handlerLine=handlerDoc.positionAt(handlerRow.offset).line+1
           const context=handlerContext(handlerDoc.fileName,handlerDoc.getText(),selected)
           if(context?.start===handlerLine){
-            const {lines,handler,forks,exits,jumps}=context
-            extras.push({...selectedLines(handlerDoc,lines),handler,forks,exits,jumps})
+            const {lines,handler,forks,exits,jumps,controls:relations}=context
+            extras.push({...selectedLines(handlerDoc,lines),handler,forks,exits,jumps,relations})
             addJumps(handlerDoc,jumps)
           }else extras.push(workspace.rangeSnippet(handlerDoc,Math.max(1,handlerLine-1),Math.min(handlerDoc.lineCount,handlerLine+55)))
           log('预取事件处理函数 '+workspace.relPath(handlerDoc.uri)+':'+handlerLine)
@@ -506,12 +658,14 @@ export function activate(ctx:v.ExtensionContext){
           if(existing)return existing
           const uri=v.Uri.file(path.resolve(workspace.rootPath,rel))
           if(!await workspace.allowed(uri))return
+          deps.add(key(uri))
           const file=await doc(key(uri))
           sources.set(rel,file)
           return file
         }
         try{
-          const matches=node?[]:eventMatches??await relationIndex.lookup(root,v.Uri.parse(pick.row.uri),start.line,focus?.symbol??pick.row.text,session.event)
+          const found=node?[]:eventMatches??await relationIndex.lookup(root,v.Uri.parse(pick.row.uri),start.line,focus?.symbol??pick.row.text,session.event,11)
+          const matches=found.slice(0,10)
           const listeners:Finding[]=[]
           for(const match of matches){
             if(match.path===start.path&&match.line===start.line)continue
@@ -527,19 +681,24 @@ export function activate(ctx:v.ExtensionContext){
           }
           if(job!==controller||id!==generation||signal.aborted)return
           if(listeners.length){
+            for(const row of listeners){
+              const file=v.workspace.textDocuments.find(f=>key(f.uri)===row.uri)
+              if(file)graph.add({from:usage,to:row,kind:'监听',basis:'静态',line:file.positionAt(row.offset).line+1})
+            }
             sourceRows.push(...listeners)
             draw()
             log('本地父监听预览 · '+listeners.length+' 处 · 入口起 '+Math.round(performance.now()-started)+' ms')
           }
           if(matches.length)log('关系索引 '+matches.length+' 处候选 → 预取 '+indexed.length+' 处')
-          if(intent==='执行流程'||intent==='事件去向'){
-            const flow=await relationIndex.listenerContext(root,originDoc.uri,matches,async rel=>(await source(rel))?.getText())
+          if(found.length>10||matches.length>indexed.length&&indexed.length>=6)result?.warnings.push('关系仅预览 '+indexed.length+' 处，可切换方向检查直接影响。')
+          if(intent==='执行流程'||intent==='事件去向'||intent==='函数逻辑'){
+            const flow=await relationIndex.listenerContext(root,originDoc.uri,matches,async rel=>(await source(rel))?.getText(),session.event?undefined:selected)
             if(job!==controller||id!==generation||signal.aborted)return
             const candidates:Finding[]=[]
             briefHandler=!matches.some(m=>m.listener)&&extras.some(e=>e.handler&&e.handler[1]-e.handler[0]<32)
-            for(const {path:rel,lines,handlers,forks,exits,jumps} of flow){
+            for(const {path:rel,lines,handlers,forks,exits,jumps,controls:relations} of flow){
               const file=sources.get(rel)!
-              indexed.push({...selectedLines(file,lines),forks,exits,jumps})
+              if(lines.length)indexed.push({...selectedLines(file,lines),forks,exits,jumps,relations})
               addJumps(file,jumps)
               for(const handler of handlers){
                 const uri=key(file.uri),offset=file.offsetAt(file.lineAt(handler.line-1).range.start)
@@ -555,9 +714,9 @@ export function activate(ctx:v.ExtensionContext){
             const child=branch?.usage.path?{path:branch.usage.path,prop:branch.prop}:undefined
             const values=await relationIndex.valueContext(root,originDoc.uri,pick.row.binding??selected,pick.row.offset,async rel=>(await source(rel))?.getText(),child)
             if(job!==controller||id!==generation||signal.aborted)return
-            for(const {path:rel,lines,writes} of values){
+            for(const {path:rel,lines,writes,transforms:relations} of values){
               const file=sources.get(rel)!,uri=key(file.uri)
-              indexed.push({...selectedLines(file,lines),writes:writes.map(w=>w.line)})
+              if(lines.length)indexed.push({...selectedLines(file,lines),relations,writes:writes.map(w=>w.line)})
               for(const {line,text} of writes){
                 const offset=file.offsetAt(file.lineAt(line-1).range.start)
                 writeRows.push({uri,offset,line,text,kind:'path'})
@@ -568,8 +727,41 @@ export function activate(ctx:v.ExtensionContext){
               draw();log('本地状态写入预览 · '+writeRows.length+' 处 · 入口起 '+Math.round(performance.now()-started)+' ms')
             }
           }
+          if(!node){
+            const facts=new Set<string>()
+            for(const item of [...extras,...indexed]){
+              if(!item.relations?.length)continue
+              const file=sources.get(item.path??'')??await doc(item.uri)
+              if(job!==controller||id!==generation||signal.aborted)return
+              for(const {line,label} of item.relations){
+                const identity=JSON.stringify([item.uri,line,label])
+                if(line<1||line>file.lineCount||facts.has(identity))continue
+                facts.add(identity)
+                const row={uri:item.uri,line,offset:file.offsetAt(file.lineAt(line-1).range.start),text:label,kind:'path' as const}
+                details.push(row)
+                graph.add({from:usage,to:row,kind:item.writes?'转换':'控制',basis:'候选',line})
+              }
+            }
+            if(jumpRows.length){
+              const destinations=await relationIndex.destinations(root,originDoc.uri,jumpRows.map(r=>r.text))
+              for(const dest of destinations){
+                const file=await source(dest.path)
+                if(job!==controller||id!==generation||signal.aborted)return
+                if(!file||dest.line<1||dest.line>file.lineCount)continue
+                const {line,label}=dest
+                const to:TraceRow={uri:key(file.uri),offset:file.offsetAt(file.lineAt(line-1).range.start),line,text:label,kind:'path'}
+                const group=destinationsByTarget.get(dest.target)??[]
+                group.push(to);destinationsByTarget.set(dest.target,group)
+                graph.add({from:usage,to,kind:'导航',basis:'候选',line})
+              }
+            }
+            for(const to of jumpRows)graph.add({from:usage,to,kind:'导航',basis:'候选',line:to.line})
+            for(const to of writeRows)graph.add({from:usage,to,kind:'写入',basis:'静态',line:to.line})
+            if(details.length||destinationsByTarget.size)draw()
+          }
         }catch(error){
           signal.throwIfAborted()
+          if(job===controller&&id===generation)result?.warnings.push('本地分析未完成：'+String(error))
           log('关系索引预取失败 '+String(error))
         }
         mark('关系索引与片段预取')
@@ -577,6 +769,7 @@ export function activate(ctx:v.ExtensionContext){
         if(docs.length)log('业务文档 '+docs.join('、'))
         // 已给出短处理函数且无父监听时，只列出文档入口，仍允许按需读取。
         const docEvidence=node||briefHandler?[]:await workspace.preloadDocs(docs,[start.path??'',focus?.symbol??'',intent,...sources.keys()])
+        for(const item of docEvidence)deps.add(item.uri)
         if(docEvidence.length)log('预加载业务文档 '+docEvidence.map(e=>e.path).join('、'))
         mark('业务文档发现与预加载')
         log('生成参数 '+JSON.stringify(params))
@@ -584,27 +777,30 @@ export function activate(ctx:v.ExtensionContext){
         const answer=await trace(start,workspace.tools,ask,signal,branch,target,log,docs,[...extras,...indexed,...docEvidence])
         mark('追踪与证据核对（含模型和工具）')
         if(job!==controller||id!==generation||signal.aborted)return
-        const steps=await Promise.all(answer.steps.map(async ({uri,line,text,role,branch})=>{
+        const steps=await Promise.all(answer.steps.map(async ({uri,line,text,role,branch,basis})=>{
           const file=await doc(uri)
           const offset=file.offsetAt(file.lineAt(line-1).range.start)
-          return {uri,offset,line,text,role,branch,kind:'unknown' as const}
+          return {uri,offset,line,text,role,branch,basis,kind:'unknown' as const}
         }))
         if(job!==controller||id!==generation||signal.aborted)return
+        const covered=(row:TraceRow)=>steps.some(s=>s.uri===row.uri&&s.line===row.line)
+        if(!node)log('证据覆盖 · 写入 '+writeRows.filter(covered).length+'/'+writeRows.length+' · 跳转 '+jumpRows.filter(covered).length+'/'+jumpRows.length+' · 仅位置 '+steps.filter(s=>s.basis==='待核实 · 未取证').length)
         if(!node)for(const item of [...extras,...indexed]){
           const rows=prefetch.get(item.uri)??new Set<number>()
           for(const match of item.snippet.matchAll(/^(\d+): /gm))rows.add(Number(match[1]))
           if(rows.size)prefetch.set(item.uri,rows)
         }
         const parent=node===session.node?traces.get(node)?.parent:session.node
-        traces.set(node,{steps,parent,gap:answer.gap,summary:answer.summary})
+        const gaps=[answer.gap,...coverage].filter(Boolean)
+        traces.set(node,{steps,parent,gap:gaps.join('\n'),summary:answer.summary})
         if(node&&node!==session.node)visit(node);else draw()
         mark('整理结果与更新面板')
-        const details=answer.steps.map(({path:rel,uri,line,text,role,branch},index)=>{
+        const loggedSteps=answer.steps.map(({path:rel,uri,line,text,role,branch},index)=>{
           const location=rel??workspace.relPath(v.Uri.parse(uri))
           const route=branch?' ['+branch.join(' › ').replace(/\s+/g,' ')+']':''
           return String(index+1).padStart(2,'0')+' ['+(role?roleName(role):'位置')+']'+route+' '+location+':'+line+' · '+text.replace(/\s+/g,' ')
         })
-        log(['完成 · '+answer.steps.length+' 步'+(answer.gap?' · 断点：'+answer.gap.replace(/\s+/g,' '):''),...details].join('\n'))
+        log(['完成 · '+answer.steps.length+' 步'+(answer.gap?' · 断点：'+answer.gap.replace(/\s+/g,' '):''),...loggedSteps].join('\n'))
         return answer.steps.length
       }catch(e){
         const reason=String(signal.aborted?signal.reason:e)
@@ -618,17 +814,17 @@ export function activate(ctx:v.ExtensionContext){
     })
   }
   function resultSources(){
-    const uris=new Set<string>()
+    const uris=new Set([...dependencies,...graph.dependencies])
     if(current)uris.add(key(current.d))
     if(result)for(const row of result.rows)uris.add(row.uri)
     for(const view of traces.values())for(const row of view.steps)uris.add(row.uri)
-    for(const row of [...writeRows,...jumpRows])uris.add(row.uri)
+    for(const row of [...writeRows,...jumpRows,...details])uris.add(row.uri)
     return uris
   }
-  // 只有当前结果展示的源码变化才使结果失效，浏览其他文件不打断探索。
+  // 取证用过但未展示的文件也会影响结论。浏览无关文件不打断探索。
   const invalidate=(uri?:v.Uri)=>{
     if(!current)return
-    if(uri&&!resultSources().has(key(uri))){prefetch.delete(key(uri));return}
+    if(uri&&!/(?:^|\/)(?:package|tsconfig|jsconfig)\.json$/i.test(uri.path)&&!resultSources().has(key(uri))){prefetch.delete(key(uri));return}
     stopTrace();generation++;result=undefined;display(current.prop,'源码有变化，请重新分析。')
   }
   const changed=(operation:'create'|'change'|'delete')=>(uri?:v.Uri)=>{

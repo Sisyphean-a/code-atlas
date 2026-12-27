@@ -47,12 +47,13 @@ export async function explore(d:v.TextDocument,query:LocalQuery,alive:()=>boolea
     const label=tsDeclaration?'引用':'定义'
     if(!root||root.uri.scheme!=='file')warnings.add('请打开本地工程目录。')
     else try{
-      const hits=await symbolPreview(root.uri.fsPath,tsDeclaration?'references':'definition',d,offset,alive)
+      const member=prop.includes('.')&&source.startsWith(prop,offset)?offset+prop.lastIndexOf('.')+1:offset
+      const hits=await symbolPreview(root.uri.fsPath,tsDeclaration?'references':'definition',d,member,alive,{onLimit:(n,total)=>warnings.add('仅预览 '+n+' 处，语言服务原始返回 '+total+' 处（含重复或范围外位置）。可切换方向查看修改影响。')})
       for(const hit of hits){
         const uri=key(hit.file.uri)
         if(uri===rows[0].uri&&hit.offset===offset)continue
         const line=hit.file.lineAt(hit.file.positionAt(hit.offset)).text.trim()
-        rows.push({uri,offset:hit.offset,kind:'path',text:label+' · '+line})
+        rows.push({uri,offset:hit.offset,kind:'path',text:(hit.imported?'仅导入':label)+' · '+line})
       }
       if(rows.length===1)warnings.add('语言服务未返回其他工作区内的'+label+'位置。')
     }catch(error){warnings.add('查询'+label+'失败：'+String(error))}
