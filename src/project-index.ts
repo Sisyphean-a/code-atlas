@@ -2,7 +2,7 @@ import path from 'node:path'
 import ts from 'typescript'
 import {requestFact} from './request-fact'
 import {NodeTypes,type ElementNode,type DirectiveNode} from '@vue/compiler-dom'
-import {vueSource} from './vue-source'
+import {vueSource,type VueSource} from './vue-source'
 import {collectEmits,shadowed,type EmitSite} from './vue-events'
 import {mappedPaths,type PathMappings} from './path-mappings'
 
@@ -27,8 +27,8 @@ type SlotUse = {
 }
 type SlotOutlet = { name:string; line:number; column:number; props:PropUse[] }
 type TemplateUsage = { tag:string; line:number; column:number; props:PropUse[]; events:EventUse[]; slots:SlotUse[] }
-type RawImport = { specifier:string; defaultLocal?:string; namespaceLocal?:string; named:{local:string;imported:string}[]; line:number; column:number }
-type ResolvedImport = RawImport & { targetPath?:string }
+type RawImport = { targetPath?:string; specifier:string; defaultLocal?:string; namespaceLocal?:string; named:{local:string;imported:string}[]; line:number; column:number }
+type ResolvedImport = RawImport
 type SymbolDef = { name:string; line:number; column:number; exports?:string[] }
 type PropDecl = { name:string; line:number; column:number; path?:string }
 type PropertyDef = { name:string; line:number; column:number }
@@ -55,8 +55,8 @@ type ParsedFile = {
   properties:PropertyDef[]
   endpoints:ApiEndpoint[]
   provides:ProvideSite[]
-  types:Map<string,TypeShape>
-  typeExports:Map<string,TypeExport[]>
+  types?:Map<string,TypeShape>
+  typeExports?:Map<string,TypeExport[]>
   starTypeExports:string[]
 }
 
@@ -65,8 +65,6 @@ type ResolvedEmitSite=EmitSite & {line:number;column:number;path:string}
 type ComponentUse={parent:ParsedFile;usage:TemplateUsage;target?:string}
 type PackageView={
   packageRoot:string
-  resolvedImports:Map<string,ResolvedImport[]>
-  resolvedTargets:Map<string,Map<RawImport,string|undefined>>
   importsByTarget:Map<string,Map<string,ResolvedImport[]>>
   usagesByParent:Map<string,ComponentUse[]>
   usagesByTarget:Map<string,Map<string,ComponentUse[]>>
@@ -183,13 +181,15 @@ function shapeFromDeclaration(decl:ts.InterfaceDeclaration|ts.TypeAliasDeclarati
   return shape
 }
 function addTypeExport(file:Omit<ParsedFile,'path'>,name:string,target:TypeExport){
-  const entries=file.typeExports.get(name)
+  const exportsByName=file.typeExports??=new Map()
+  const entries=exportsByName.get(name)
   if(entries)entries.push(target)
-  else file.typeExports.set(name,[target])
+  else exportsByName.set(name,[target])
 }
 function collectTypeData(ast:ts.SourceFile,file:Omit<ParsedFile,'path'>,locate:(offset:number)=>{line:number;column:number}){
   for(const stmt of ast.statements){
     if((ts.isInterfaceDeclaration(stmt)||ts.isTypeAliasDeclaration(stmt))&&stmt.name){
+      file.types??=new Map()
       file.types.set(stmt.name.text,shapeFromDeclaration(stmt,ast,locate))
       if(hasModifier(stmt,ts.SyntaxKind.ExportKeyword)){
         addTypeExport(file,hasModifier(stmt,ts.SyntaxKind.DefaultKeyword)?'default':stmt.name.text,{local:stmt.name.text})
@@ -466,8 +466,8 @@ function listener(prop:DirectiveNode){
   if(prop.name!=='on'||prop.arg?.type!==NodeTypes.SIMPLE_EXPRESSION||!prop.arg.isStatic||!prop.exp?.loc.source.trim())return
   return {name:prop.arg.content,start:prop.loc.start.offset,offset:prop.arg.loc.start.offset}
 }
-function parseVue(source:string,file:Omit<ParsedFile,'path'>){
-  const vue=vueSource(source)
+function parseVue(vue:VueSource,file:Omit<ParsedFile,'path'>){
+  const {source}=vue
   for(const block of vue.tree.children){
     if(block.type!==NodeTypes.ELEMENT||block.tag!=='script'||block.props.some(p=>p.name==='src'))continue
     const script=vue.script(block)
@@ -585,13 +585,13 @@ function parseVue(source:string,file:Omit<ParsedFile,'path'>){
     for(const child of template.children)if(child.type===NodeTypes.ELEMENT)visitElement(child)
   }
 }
-function parseFile(filePath:string,text:string):ParsedFile{
+function parseFile(filePath:string,text:string,vue?:VueSource):ParsedFile{
   const file:Omit<ParsedFile,'path'>={
     imports:[],templateUsages:[],slotOutlets:[],parentBindings:new Map(),emits:[],emitRefs:[],props:[],propRefs:[],modelDefs:[],
-    symbols:[],properties:[],endpoints:[],provides:[],types:new Map(),typeExports:new Map(),starTypeExports:[]
+    symbols:[],properties:[],endpoints:[],provides:[],starTypeExports:[]
   }
   if(/\.vue$/i.test(filePath)){
-    parseVue(text,file)
+    parseVue(vue??vueSource(text),file)
   }else{
     const kind=/\.(?:tsx|jsx)$/i.test(filePath)?ts.ScriptKind.TSX:ts.ScriptKind.TS
     parseTsInto(ts.createSourceFile(filePath,text,ts.ScriptTarget.Latest,true,kind),0,text,file)
@@ -641,7 +641,7 @@ function resolveComponentTarget(tag:string,imports:ResolvedImport[]){
 }
 const short=(text:string)=>text.length>72?text.slice(0,69)+'...':text
 function hasTypeSurface(file:ParsedFile){
-  return file.types.size>0||file.typeExports.size>0||file.starTypeExports.length>0
+  return !!file.types?.size||!!file.typeExports?.size||file.starTypeExports.length>0
 }
 function tagMatches(tag:string,symbol:string,imports:ResolvedImport[]){
   if(tag===symbol||camel(tag)===symbol)return true
@@ -723,7 +723,7 @@ export class ProjectRelationIndex {
     }
   }
   private removeImportEdges(view:PackageView,filePath:string){
-    const resolved=view.resolvedImports.get(filePath)??[]
+    const resolved=this.packages.get(view.packageRoot)?.get(filePath)?.imports??[]
     for(const imp of resolved){
       if(!imp.targetPath)continue
       const map=view.importsByTarget.get(imp.targetPath)
@@ -733,7 +733,7 @@ export class ProjectRelationIndex {
     }
   }
   private indexUsages(view:PackageView,file:ParsedFile){
-    const resolved=view.resolvedImports.get(file.path)??[]
+    const resolved=file.imports
     const uses:ComponentUse[]=[]
     for(const usage of file.templateUsages){
       const target=resolveComponentTarget(usage.tag,resolved)
@@ -746,7 +746,8 @@ export class ProjectRelationIndex {
       if(list)list.push(use)
       else byParent.set(file.path,[use])
     }
-    view.usagesByParent.set(file.path,uses)
+    if(uses.length)view.usagesByParent.set(file.path,uses)
+    else view.usagesByParent.delete(file.path)
   }
   private removeIndexedUsages(view:PackageView,filePath:string){
     const old=view.usagesByParent.get(filePath)??[]
@@ -762,11 +763,8 @@ export class ProjectRelationIndex {
   private addViewFile(view:PackageView,file:ParsedFile){
     const packageRoot=view.packageRoot
     const files=this.packages.get(packageRoot)!
-    const resolved=file.imports.map(imp=>({...imp,targetPath:resolveSpecifier(packageRoot,file.path,imp.specifier,files,this.mappings.get(packageRoot))}))
-    view.resolvedImports.set(file.path,resolved)
-    const targets=new Map<RawImport,string|undefined>()
-    file.imports.forEach((imp,index)=>targets.set(imp,resolved[index].targetPath))
-    view.resolvedTargets.set(file.path,targets)
+    const resolved=file.imports
+    for(const imp of resolved)imp.targetPath=resolveSpecifier(packageRoot,file.path,imp.specifier,files,this.mappings.get(packageRoot))
     this.addImportEdges(view,file,resolved)
     this.computeEffective(view,file)
     this.indexUsages(view,file)
@@ -774,15 +772,17 @@ export class ProjectRelationIndex {
   private removeViewFile(view:PackageView,filePath:string){
     this.removeImportEdges(view,filePath)
     this.removeIndexedUsages(view,filePath)
-    view.resolvedImports.delete(filePath)
-    view.resolvedTargets.delete(filePath)
     view.effectiveProps.delete(filePath)
     view.effectiveEmits.delete(filePath)
   }
 
-  updateFile(packageRoot:string,filePath:string,text:string){
+  updateFile(packageRoot:string,filePath:string,text:string,vue?:VueSource){
     if(!withinPackage(packageRoot,filePath))return
-    const file=parseFile(filePath,text)
+    this.restoreFile(packageRoot,parseFile(filePath,text,vue))
+  }
+  fileFacts(packageRoot:string){return this.packages.get(packageRoot)}
+  restoreFile(packageRoot:string,file:ParsedFile){
+    const filePath=file.path
     let files=this.packages.get(packageRoot)
     const old=files?.get(filePath)
     const view=this.views.get(packageRoot)
@@ -821,16 +821,13 @@ export class ProjectRelationIndex {
     if(view)return view
     const files=this.packages.get(packageRoot)??new Map<string,ParsedFile>()
     view={
-      packageRoot,resolvedImports:new Map(),resolvedTargets:new Map(),importsByTarget:new Map(),
+      packageRoot,importsByTarget:new Map(),
       usagesByParent:new Map(),usagesByTarget:new Map(),effectiveProps:new Map(),effectiveEmits:new Map()
     }
     const mappings=this.mappings.get(packageRoot)
     for(const file of files.values()){
-      const resolved=file.imports.map(imp=>({...imp,targetPath:resolveSpecifier(packageRoot,file.path,imp.specifier,files,mappings)}))
-      view.resolvedImports.set(file.path,resolved)
-      const targets=new Map<RawImport,string|undefined>()
-      file.imports.forEach((imp,index)=>targets.set(imp,resolved[index].targetPath))
-      view.resolvedTargets.set(file.path,targets)
+      const resolved=file.imports
+      for(const imp of resolved)imp.targetPath=resolveSpecifier(packageRoot,file.path,imp.specifier,files,mappings)
       this.addImportEdges(view,file,resolved)
     }
     for(const file of files.values())this.computeEffective(view,file)
@@ -853,7 +850,7 @@ export class ProjectRelationIndex {
     const files=this.packages.get(view.packageRoot)!
     const file=files.get(filePath)
     if(!file)return
-    const entries=file.typeExports.get(exportName)
+    const entries=file.typeExports?.get(exportName)
     if(entries){
       for(const entry of entries){
         if(entry.local)this.resolveNamedType(view,filePath,entry.local,visited,result)
@@ -879,12 +876,12 @@ export class ProjectRelationIndex {
       const [namespace,...rest]=name.split('.')
       const imp=file.imports.find(item=>item.namespaceLocal===namespace)
       if(imp){
-        const target=view.resolvedTargets.get(filePath)?.get(imp)
+        const target=imp.targetPath
         if(target)this.resolveExportedType(view,target,rest.join('.'),visited,result)
       }
       return
     }
-    const localShape=file.types.get(name)
+    const localShape=file.types?.get(name)
     if(localShape){
       for(const member of localShape.members)result.members.push({name:member.name,path:filePath,line:member.line,column:member.column})
       for(const call of localShape.calls)result.calls.push({name:call.name,path:filePath,line:call.line,column:call.column})
@@ -893,13 +890,13 @@ export class ProjectRelationIndex {
     }
     for(const imp of file.imports){
       if(imp.defaultLocal===name){
-        const target=view.resolvedTargets.get(filePath)?.get(imp)
+        const target=imp.targetPath
         if(target)this.resolveExportedType(view,target,'default',visited,result)
         return
       }
       const named=imp.named.find(item=>item.local===name)
       if(named){
-        const target=view.resolvedTargets.get(filePath)?.get(imp)
+        const target=imp.targetPath
         if(target)this.resolveExportedType(view,target,named.imported,visited,result)
         return
       }
@@ -919,7 +916,8 @@ export class ProjectRelationIndex {
     for(const model of file.modelDefs){
       this.appendUnique(props,propsSeen,[{name:model.name,line:model.line,column:model.column,path:file.path}])
     }
-    view.effectiveProps.set(file.path,props)
+    if(props.length)view.effectiveProps.set(file.path,props)
+    else view.effectiveProps.delete(file.path)
     const emitsSeen=new Set<string>()
     const emits:ResolvedEmitSite[]=[]
     this.appendUnique(emits,emitsSeen,rawEmits)
@@ -936,7 +934,8 @@ export class ProjectRelationIndex {
     for(const model of file.modelDefs){
       this.appendUnique(emits,emitsSeen,[{kind:'emitDecl',name:'update:'+model.name,offset:0,end:0,path:file.path,line:model.line,column:model.column}])
     }
-    view.effectiveEmits.set(file.path,emits)
+    if(emits.length)view.effectiveEmits.set(file.path,emits)
+    else view.effectiveEmits.delete(file.path)
   }
 
   // 未解析的静态导入留给语言服务核实，不作为模型的已确认关系。
@@ -950,7 +949,7 @@ export class ProjectRelationIndex {
     for(const file of parents){
       if(file.path===childPath)continue
       for(const imp of file.parentBindings.get(key)!){
-        const target=view.resolvedTargets.get(file.path)?.get(imp)
+        const target=imp.targetPath
         if(target!==undefined&&target!==childPath)continue
         result.push(file.path)
         break
@@ -1044,7 +1043,7 @@ export class ProjectRelationIndex {
     const symbol=(input.symbol??'').trim()
     const propKey=camel(symbol)
     const limit=Math.max(1,input.limit??8)
-    const currentImports=view.resolvedImports.get(currentPath)??[]
+    const currentImports=current.imports
     const matches:IndexMatch[]=[]
     const add=(match:IndexMatch)=>matches.push(match)
     const atEvent=(p:{line:number;column:number;name:string})=>p.line===input.line&&p.column===input.event?.column&&p.name===symbol

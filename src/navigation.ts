@@ -2,7 +2,7 @@ import ts from 'typescript'
 import {localChecker} from './analysis'
 import {requestFact} from './request-fact'
 import {NodeTypes} from '@vue/compiler-dom'
-import {vueSource} from './vue-source'
+import {vueSource,type VueSource} from './vue-source'
 
 export type NavigationEntry = { path: string; line: number; label: string }
 type Resolve = (from: string, specifier: string) => string | undefined
@@ -466,26 +466,21 @@ function addFunctionFact(facts: FileFacts, name: string, node: ts.Node, line: nu
   return fact
 }
 
-function parseFile(filePath: string, text: string): FileFacts {
+function parseFile(filePath: string, text: string, parsed?: VueSource): FileFacts {
   const facts = createFileFacts(filePath)
   const globalLine = lineLocator(text)
   const scripts: ScriptBlock[] = []
   const templateBlocks: { source: string; loc: (offset: number) => number }[] = []
 
   if (filePath.endsWith('.vue')) {
-    const vue = vueSource(text)
+    const vue = parsed ?? vueSource(text)
     for (const child of vue.tree.children) {
       if (child.type !== NodeTypes.ELEMENT) continue
       if (child.tag === 'script') {
         const body = child.children[0]
         if (!body || body.type !== NodeTypes.TEXT) continue
-        let lang = ''
-        for (const prop of child.props) {
-          if (prop.type === NodeTypes.ATTRIBUTE && prop.name === 'lang') lang = prop.value?.content ?? ''
-        }
-        const scriptName = /[jt]sx$/.test(lang) ? 'input.tsx' : 'input.ts'
         const base = body.loc.start.offset
-        const ast = ts.createSourceFile(scriptName, body.loc.source, ts.ScriptTarget.Latest, true)
+        const ast = vue.script(child)!
         const setup = child.props.some(prop => prop.type === NodeTypes.ATTRIBUTE && prop.name === 'setup')
         scripts.push({ ast, loc: offset => globalLine(base + offset), setup })
       } else if (child.tag === 'template') {
@@ -1195,13 +1190,37 @@ function readLabel(read: RouteReadFact, route: RouteRecord, prefix = '') {
 
 export class NavigationIndex {
   private readonly files = new Map<string, FileFacts>()
+  private summary?: { records: RouteRecord[]; globals: GlobalGuardFact[]; configs: RouterConfigFact[] }
 
-  update(path: string, text: string) {
-    this.files.delete(path)
-    this.files.set(path, NAV_SIGNAL.test(text) ? parseFile(path, text) : createFileFacts(path))
+  private collect() {
+    if (this.summary) return this.summary
+    const records: RouteRecord[] = []
+    const globals: GlobalGuardFact[] = []
+    const configs: RouterConfigFact[] = []
+    for (const facts of this.files.values()) {
+      records.push(...facts.routes)
+      globals.push(...facts.globals)
+      configs.push(...facts.routerConfigs)
+    }
+    records.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line)
+    globals.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line)
+    configs.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line)
+    return this.summary = { records, globals, configs }
+  }
+
+  update(path: string, text: string, vue?: VueSource) {
+    this.restoreFile(NAV_SIGNAL.test(text) ? parseFile(path, text, vue) : createFileFacts(path))
+  }
+
+  fileFacts() { return this.files }
+
+  restoreFile(facts: FileFacts) {
+    this.remove(facts.path)
+    this.files.set(facts.path, facts)
   }
 
   remove(path: string) {
+    this.summary = undefined
     this.files.delete(path)
   }
 
@@ -1218,9 +1237,7 @@ export class NavigationIndex {
       return normalized
     }
 
-    const records: RouteRecord[] = []
-    for (const facts of this.files.values()) records.push(...facts.routes)
-    records.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line)
+    const { records } = this.collect()
 
     const nameMatched = records.filter(record => routeMatches(record, rawTarget, true))
     let matched = nameMatched
@@ -1483,9 +1500,7 @@ export class NavigationIndex {
       emitRoute(record, false, redirectVisited, 0)
     })
 
-    const globals: GlobalGuardFact[] = []
-    for (const facts of this.files.values()) globals.push(...facts.globals)
-    globals.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line)
+    const { globals } = this.collect()
     for (const guard of globals) {
       add({ path: guard.file, line: guard.line, label: `全局守卫 ${guard.kind}（候选）` })
       if (guard.callbackName) {
@@ -1507,9 +1522,7 @@ export class NavigationIndex {
   }
 
   private allRouterConfigs(): RouterConfigFact[] {
-    const configs: RouterConfigFact[] = []
-    for (const facts of this.files.values()) configs.push(...facts.routerConfigs)
-    configs.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line)
+    const { configs } = this.collect()
     return configs
   }
 }

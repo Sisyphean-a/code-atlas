@@ -3,8 +3,11 @@ import {NodeTypes,type TemplateChildNode} from '@vue/compiler-dom'
 import type {VueSource} from './vue-source'
 import {localChecker} from './analysis'
 
-const printer=ts.createPrinter({removeComments:true})
-const typeText=(node:ts.Node)=>printer.printNode(ts.EmitHint.Unspecified,node,node.getSourceFile())
+let printer:ts.Printer|undefined
+function typeText(node:ts.Node){
+  printer??=ts.createPrinter({removeComments:true})
+  return printer.printNode(ts.EmitHint.Unspecified,node,node.getSourceFile())
+}
 
 function signature(fn:ts.SignatureDeclaration){
   const params=fn.parameters.map(p=>{

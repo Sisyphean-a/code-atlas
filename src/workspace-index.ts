@@ -1,11 +1,14 @@
 import * as v from 'vscode'
 import path from 'node:path'
+import {createHash} from 'node:crypto'
+import {serialize,deserialize} from 'node:v8'
 import {ProjectRelationIndex,packageRootForPath,type IndexLookup,type IndexMatch} from './project-index'
 import {readPathMappings} from './path-mappings'
 import {inScope} from './agent'
 import {key} from './vscode-api'
 import {flowContext} from './flow-context'
 import {NavigationIndex} from './navigation'
+import {vueSource} from './vue-source'
 import {valueContext} from './value-context'
 
 const SOURCE=/\.(?:vue|tsx?|jsx?)$/i
@@ -15,12 +18,39 @@ type Change = {
   run:()=>Promise<void>
 }
 
+type FileSnapshot = {
+  hashes:Map<string,string>
+  relations:NonNullable<ReturnType<ProjectRelationIndex['fileFacts']>>
+  navigation:ReturnType<NavigationIndex['fileFacts']>
+}
+
+function updateIndexes(entry:PackageEntry,packageRoot:string,rel:string,text:string){
+  const hash=createHash('sha256').update(text,'utf16le').digest('base64')
+  entry.hashes.set(rel,hash)
+  const saved=entry.saved
+  if(saved?.hashes.get(rel)===hash){
+    const relation=saved.relations.get(rel),navigation=saved.navigation.get(rel)
+    if(relation&&navigation){
+      entry.index.restoreFile(packageRoot,relation)
+      entry.navigation.restoreFile(navigation)
+      return
+    }
+  }
+  const vue=rel.endsWith('.vue')?vueSource(text):undefined
+  entry.index.updateFile(packageRoot,rel,text,vue)
+  entry.navigation.update(rel,text,vue)
+}
+
 type PackageEntry = {
+  packageRoot:string
+  hashes:Map<string,string>
+  saved?:FileSnapshot
   navigation:NavigationIndex
   index:ProjectRelationIndex
   ready:Promise<void>
   deferred:Map<string,v.Uri>
   pending:Map<string,Change>
+  idleTimer?:ReturnType<typeof setTimeout>
   config?:Awaited<ReturnType<typeof readPathMappings>>
 }
 
@@ -29,6 +59,8 @@ export class WorkspaceRelationIndex {
   private roots=new Map<string,Promise<string[]>>()
   private disposed=false
   private speculative?:string
+  private recent?:string
+  private idle?:{key:string;data:Buffer}
   private active?:()=>boolean
   private cancelled(id:string){
     if(this.speculative===id&&!this.active?.())this.dropPackage(id)
@@ -119,8 +151,7 @@ export class WorkspaceRelationIndex {
           if(this.cancelled(cacheKey)||this.packages.get(cacheKey)!==entry)return
           const text=await this.readText(uri,documents)
           if(this.cancelled(cacheKey)||this.packages.get(cacheKey)!==entry)return
-          entry.index.updateFile(packageRoot,rel,text)
-          entry.navigation.update(rel,text)
+          updateIndexes(entry,packageRoot,rel,text)
         }catch(error){
           if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error
         }
@@ -132,10 +163,15 @@ export class WorkspaceRelationIndex {
     const cacheKey=this.cacheKey(workspaceRoot,packageRoot)
     let entry=this.packages.get(cacheKey)
     if(!entry){
-      entry={ready:Promise.resolve(),navigation:new NavigationIndex(),index:new ProjectRelationIndex(),pending:new Map(),deferred:new Map()}
+      entry={packageRoot,hashes:new Map(),ready:Promise.resolve(),navigation:new NavigationIndex(),index:new ProjectRelationIndex(),pending:new Map(),deferred:new Map()}
+      if(this.idle?.key===cacheKey){
+        entry.saved=deserialize(this.idle.data) as FileSnapshot
+        this.idle=undefined
+      }
       this.packages.set(cacheKey,entry)
       entry.ready=this.buildPackage(workspaceRoot,packageRoot,roots,entry)
     }
+    clearTimeout(entry.idleTimer)
     try{
       await entry.ready
       // 首次查询父级仅解析 Vue；首次完整查询再消费同一次发现的脚本清单。
@@ -145,6 +181,15 @@ export class WorkspaceRelationIndex {
         entry.ready=this.load(workspaceRoot,packageRoot,entry,scripts)
       }
       await entry.ready
+      entry.saved=undefined
+      if(this.packages.get(cacheKey)===entry){
+        // 保留最近查询的包；后台预热不挤掉它，也不延长其他包的寿命。
+        if(this.speculative!==cacheKey){
+          if(this.recent&&this.recent!==cacheKey)this.expireIdle(this.recent)
+          this.recent=cacheKey
+        }
+        if(this.recent!==cacheKey)this.expireIdle(cacheKey)
+      }
       return entry
     }catch(error){
       if(this.packages.get(cacheKey)===entry)this.dropPackage(cacheKey)
@@ -173,7 +218,7 @@ export class WorkspaceRelationIndex {
       }
       // 父文件也可能刚编辑；等待防抖中和已开始的更新，期间的新版本同样要处理。
       while(entry.pending.size)await Promise.all(Array.from(entry.pending.values(),change=>change.run()))
-      if(this.roots.get(root)===discovery)return {index:entry.index,navigation:entry.navigation,packageRoot,rel}
+      if(this.roots.get(root)===discovery&&this.packages.get(this.cacheKey(workspaceRoot,packageRoot))===entry)return {index:entry.index,navigation:entry.navigation,packageRoot,rel}
     }
   }
   async destinations(root:v.WorkspaceFolder,uri:v.Uri,targets:string[]){
@@ -239,10 +284,27 @@ export class WorkspaceRelationIndex {
     const {index,packageRoot,rel}=ready
     return index.parentFiles(packageRoot,rel,prop).map(file=>v.Uri.joinPath(workspaceRoot.uri,file))
   }
+  private expireIdle(cacheKey:string){
+    const entry=this.packages.get(cacheKey)
+    if(!entry)return
+    clearTimeout(entry.idleTimer)
+    entry.idleTimer=setTimeout(()=>{
+      // 仅保留一个已查询包的解析事实，不保存源码、工作区 URI 或派生查询视图。
+      const relations=entry.index.fileFacts(entry.packageRoot)
+      if(this.speculative!==cacheKey&&relations&&!entry.pending.size){
+        const data=serialize({hashes:entry.hashes,relations,navigation:entry.navigation.fileFacts()} satisfies FileSnapshot)
+        this.idle={key:cacheKey,data}
+      }
+      this.dropPackage(cacheKey)
+    },5*60_000)
+    entry.idleTimer.unref()
+  }
   private dropPackage(cacheKey:string){
+    if(this.recent===cacheKey)this.recent=undefined
     if(this.speculative===cacheKey){this.speculative=undefined;this.active=undefined}
     const entry=this.packages.get(cacheKey)
     if(!entry)return
+    clearTimeout(entry.idleTimer)
     for(const change of entry.pending.values())if(change.timer)clearTimeout(change.timer)
     entry.pending.clear()
     this.packages.delete(cacheKey)
@@ -256,6 +318,7 @@ export class WorkspaceRelationIndex {
     if(path.posix.basename(rel)==='package.json'){
       const root=workspaceRoot.uri.fsPath
       this.roots.delete(root)
+      if(this.idle?.key.startsWith(root+'\0'))this.idle=undefined
       for(const id of this.packages.keys())if(id.startsWith(root+'\0'))this.dropPackage(id)
     }else if(SOURCE.test(rel)){
       await this.enqueue(workspaceRoot,rel,uri,deleted,false)
@@ -293,10 +356,10 @@ export class WorkspaceRelationIndex {
         const text=!deleted&&await inScope(root,uri.fsPath)?await this.readText(uri):undefined
         // 读取过程中可能发生删除或再次编辑，旧任务不能覆盖新结果。
         if(entry.pending.get(rel)!==change)return
-        if(text===undefined){entry.index.removeFile(packageRoot,rel);entry.navigation.remove(rel)}
-        else{entry.index.updateFile(packageRoot,rel,text);entry.navigation.update(rel,text)}
+        if(text===undefined){entry.hashes.delete(rel);entry.index.removeFile(packageRoot,rel);entry.navigation.remove(rel)}
+        else updateIndexes(entry,packageRoot,rel,text)
       }catch{
-        if(entry.pending.get(rel)===change){entry.index.removeFile(packageRoot,rel);entry.navigation.remove(rel)}
+        if(entry.pending.get(rel)===change){entry.hashes.delete(rel);entry.index.removeFile(packageRoot,rel);entry.navigation.remove(rel)}
       }finally{
         if(entry.pending.get(rel)===change)entry.pending.delete(rel)
       }
@@ -307,6 +370,7 @@ export class WorkspaceRelationIndex {
   }
   dispose(){
     this.disposed=true
+    this.idle=undefined
     for(const id of this.packages.keys())this.dropPackage(id)
     this.roots.clear()
   }
